@@ -492,7 +492,7 @@ fn select_location(
     };
     if let Some(path) = old {
         let source = at(path)?.ok_or(Error::Invalid("rename source absent"))?;
-        if entry.fs_key.is_none() || entry.fs_key != source.fs_key {
+        if entry.fs_key != source.fs_key {
             return Err(Error::Invalid("rename key mismatch"));
         }
         if path != entry.relpath {

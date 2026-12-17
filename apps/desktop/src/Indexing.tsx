@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { FolderPlus, HardDrive, Pause, Play, RefreshCw } from "lucide-react";
+import {
+  FolderPlus,
+  HardDrive,
+  Pause,
+  Play,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import { describe, size, useWorkspace } from "./store";
 import { MotifMetaballLoader } from "./fridae/MotifBrand";
 import { FridaeSwitch } from "./fridae/Controls";
@@ -15,8 +22,18 @@ const kindBuckets = [
 ];
 
 export function Indexing() {
-  const { roots, status, post, storageSection, catalogSummary } =
-    useWorkspace();
+  const {
+    roots,
+    status,
+    post,
+    storageSection,
+    catalogSummary,
+    suggestions,
+    enrolling,
+    enrollFolder,
+    pickLocalFolder,
+    removeFolder,
+  } = useWorkspace();
   const x = status?.indexing;
   const [scanning, setScanning] = useState(false);
   const [previewMotion, setPreviewMotion] = useState(false);
@@ -31,7 +48,8 @@ export function Indexing() {
   }, [scanning]);
 
   const activeMotion =
-    !!x && !x.paused && (x.percent < 100 || scanning || previewMotion);
+    !!enrolling ||
+    (!!x && !x.paused && (x.percent < 100 || scanning || previewMotion));
 
   function triggerScan() {
     setScanning(true);
@@ -39,23 +57,8 @@ export function Indexing() {
   }
 
   async function enrollPath(mount_path: string, label?: string) {
-    const clean = mount_path.trim().replace(/[\\/]+$/, "");
-    if (!clean) return;
-    const derived =
-      label?.trim() || clean.split(/[\\/]/).filter(Boolean).pop() || "Folder";
-    const id =
-      derived
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "") +
-      "-" +
-      Date.now().toString(36).slice(-4);
     setScanning(true);
-    const ok = await post("roots/enroll", {
-      id,
-      label: derived,
-      mount_path: clean,
-    });
+    const ok = await enrollFolder(mount_path, label);
     if (ok) {
       setFolderPath("");
       setFolderLabel("");
@@ -64,19 +67,8 @@ export function Indexing() {
   }
 
   async function pickFolder() {
-    if ("__TAURI_INTERNALS__" in window) {
-      try {
-        const { open } = await import("@tauri-apps/plugin-dialog");
-        const selected = await open({ directory: true, multiple: false });
-        if (typeof selected === "string" && selected) {
-          await enrollPath(selected);
-        }
-        return;
-      } catch {
-        // Fallback to inline path entry
-      }
-    }
-    setShowAdd(!showAdd);
+    const handled = await pickLocalFolder();
+    if (!handled) setShowAdd(!showAdd);
   }
 
   const attentionOnly = storageSection === "attention";
@@ -247,7 +239,30 @@ export function Indexing() {
             </div>
           )}
 
-          <div className="group">DRIVES</div>
+          <div className="group">FOLDERS &amp; DRIVES</div>
+          {!roots.length && (
+            <div className="line">
+              <b>No local folders added yet</b>
+              <small>
+                Click Add folder above or choose a detected local folder below.
+              </small>
+              {suggestions.length > 0 && (
+                <div className="onboard-chips" style={{ marginTop: 12 }}>
+                  {suggestions.map((s) => (
+                    <button
+                      key={s.mount_path}
+                      className="btn"
+                      title={s.mount_path}
+                      onClick={() => void enrollPath(s.mount_path, s.label)}
+                    >
+                      <FolderPlus />
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {roots.map((r) => (
             <div className="line between" key={r.id}>
               <HardDrive />
@@ -266,6 +281,14 @@ export function Indexing() {
                   })
                 }
               />
+              <button
+                className="fr-icon"
+                title="Remove from catalog (keeps files on disk)"
+                aria-label={"Remove " + r.label}
+                onClick={() => void removeFolder(r.id, r.label)}
+              >
+                <Trash2 />
+              </button>
             </div>
           ))}
 

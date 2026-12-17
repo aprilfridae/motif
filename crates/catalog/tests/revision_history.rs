@@ -411,3 +411,31 @@ fn observe_batch_matches_single_and_updates_head_rev() -> Result<()> {
     assert!(!db.conn().prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }
+
+#[test]
+fn remove_root_cascades_cleanly() -> Result<()> {
+    let db = setup();
+    let flp = db.observe("ssd", &entry("mix.flp", 1), &stat("flp1"))?;
+    let wav = db.observe("usb", &entry("kick.wav", 2), &stat("wav1"))?;
+    db.add_segment(&wav.revision_id, "asr", &line("unique kick phrase"))?;
+    db.record_edge(&EdgeInput {
+        src: &flp.revision_id,
+        verb: "references",
+        target_loc: Some(&wav.location_id),
+        target_rev: None,
+        raw_ref: Some("kick.wav"),
+        origin: "reader.flp",
+        evidence: "sample",
+        anchor: "ch1",
+        status: "recorded",
+    })?;
+    db.remove_root("usb")?;
+    assert_eq!(db.list_roots()?.len(), 1);
+    assert!(db.fts_search("unique", &["ssd".into(), "usb".into()], 10)?.is_empty());
+    let out = db.outgoing_edges(&flp.revision_id, &["ssd".into()])?;
+    assert_eq!(out.len(), 1);
+    assert!(out[0].target_loc.is_none());
+    assert_eq!(out[0].raw_ref.as_deref(), Some("kick.wav"));
+    assert!(!db.conn().prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}

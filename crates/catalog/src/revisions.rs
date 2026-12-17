@@ -171,6 +171,63 @@ impl Catalog {
         )?)
     }
 
+    /// Remove an enrolled root and its catalog metadata without touching files on disk.
+    pub fn remove_root(&self, id: &str) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM export_job
+             WHERE root_id = ?1
+                OR project_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)
+                OR prior_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)
+                OR output_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM manual_decision
+             WHERE src_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)",
+            params![id],
+        )?;
+        // Preserve unresolved raw_ref edges from other roots pointing into this removed root; drop others.
+        tx.execute(
+            "UPDATE edge SET target_loc = NULL, target_rev = NULL
+             WHERE raw_ref IS NOT NULL
+               AND (target_loc IN (SELECT id FROM location WHERE root_id = ?1)
+                    OR target_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1))",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM edge
+             WHERE src IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)
+                OR target_loc IN (SELECT id FROM location WHERE root_id = ?1)
+                OR target_rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM segment
+             WHERE rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM job
+             WHERE rev IN (SELECT r.id FROM revision r JOIN location l ON l.id = r.loc WHERE l.root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM path_history
+             WHERE loc_id IN (SELECT id FROM location WHERE root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM revision
+             WHERE loc IN (SELECT id FROM location WHERE root_id = ?1)",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM location WHERE root_id = ?1", params![id])?;
+        require_row(tx.execute("DELETE FROM root WHERE id = ?1", params![id])?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Remount only the enrolled volume. Invalidate cursors from the old mount.
     pub fn rebase_root(&self, id: &str, path: &[u8], token: &str) -> Result<()> {
         if self.conn().execute(

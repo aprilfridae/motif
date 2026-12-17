@@ -16,6 +16,7 @@ import {
   Film,
   Folder,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Info,
   Layers,
@@ -195,7 +196,35 @@ function Sidebar({ launch }: { launch: () => void }) {
               </button>
             ))}
 
-            <div className="group">Collections</div>
+            <div className="group group-row">
+              <span>Folders</span>
+              <button
+                type="button"
+                className="fr-icon"
+                style={{ width: 22, height: 22 }}
+                title="Add local folder"
+                aria-label="Add local folder"
+                onClick={async () => {
+                  const handled = await w.pickLocalFolder();
+                  if (!handled) switchTopPanel("storage");
+                }}
+              >
+                <FolderPlus style={{ width: 13, height: 13 }} />
+              </button>
+            </div>
+            {!roots.length && (
+              <button
+                type="button"
+                className="nav"
+                onClick={async () => {
+                  const handled = await w.pickLocalFolder();
+                  if (!handled) switchTopPanel("storage");
+                }}
+              >
+                <FolderPlus />
+                <span className="fill">Add a folder…</span>
+              </button>
+            )}
             {roots.map((r) => {
               const sourceItems = results.items.length
                 ? results.items

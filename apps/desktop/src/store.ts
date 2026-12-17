@@ -39,7 +39,16 @@ export async function api<T>(
         }
       : {}),
   });
-  if (!r.ok) throw Error("Catalog request failed (" + r.status + ")");
+  if (!r.ok) {
+    let msg = "Catalog request failed (" + r.status + ")";
+    try {
+      const data = await r.json();
+      if (data?.error) msg = String(data.error);
+    } catch {
+      // ignore non-JSON body
+    }
+    throw Error(msg);
+  }
   return r.json();
 }
 export type Meta = Record<string, unknown>;
@@ -104,6 +113,10 @@ type Root = {
   file_count: number;
   last_scan_ns: number;
   volume_token: string;
+};
+export type LocalSuggestion = {
+  label: string;
+  mount_path: string;
 };
 type Status = {
   roots: Root[];
@@ -247,6 +260,8 @@ export function useStore() {
   const [settingsSection, setSettingsSection] =
     useState<SettingsSection>("readers");
   const [catalogSummary, setCatalogSummary] = useState<Item[]>([]);
+  const [suggestions, setSuggestions] = useState<LocalSuggestion[]>([]);
+  const [enrolling, setEnrolling] = useState("");
   const list = useRef<HTMLDivElement>(null),
     audio = useRef<HTMLAudioElement>(null);
   const perPanelScroll = useRef<Partial<Record<Panel, number>>>({}).current;
@@ -282,6 +297,15 @@ export function useStore() {
     api<Results>("search?q=&limit=100", undefined, c.signal)
       .then((r) => {
         if (!c.signal.aborted) setCatalogSummary(r.items ?? []);
+      })
+      .catch(() => {});
+    api<{ suggestions: LocalSuggestion[] }>(
+      "local/suggestions",
+      undefined,
+      c.signal,
+    )
+      .then((r) => {
+        if (!c.signal.aborted) setSuggestions(r.suggestions ?? []);
       })
       .catch(() => {});
     return () => c.abort();
@@ -469,9 +493,67 @@ export function useStore() {
       reload();
       return true;
     } catch (e) {
-      notify(String(e));
+      notify(e instanceof Error ? e.message : String(e));
       return false;
     }
+  }
+  async function enrollFolder(mount_path: string, label?: string) {
+    const clean = mount_path.trim().replace(/[\\/]+$/, "");
+    if (!clean) return false;
+    const derived =
+      label?.trim() || clean.split(/[\\/]/).filter(Boolean).pop() || "Folder";
+    const id =
+      derived
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") +
+      "-" +
+      Date.now().toString(36).slice(-4);
+    setEnrolling(derived);
+    try {
+      const res = await api<{
+        ok?: boolean;
+        report?: { scan?: { scanned_files?: number } };
+      }>("roots/enroll", {
+        id,
+        label: derived,
+        mount_path: clean,
+      });
+      const count = res.report?.scan?.scanned_files;
+      notify(
+        count != null
+          ? `Indexed ${derived} (${count.toLocaleString()} files)`
+          : `Indexed ${derived}`,
+      );
+      reload();
+      return true;
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setEnrolling("");
+    }
+  }
+  async function pickLocalFolder(): Promise<boolean> {
+    if (!isTauri) return false;
+    try {
+      const { open: openDialog } = await import("@tauri-apps/plugin-dialog");
+      const selected = await openDialog({ directory: true, multiple: false });
+      if (typeof selected === "string" && selected) {
+        await enrollFolder(selected);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async function removeFolder(id: string, label: string) {
+    const ok = await post("roots/" + enc(id) + "/remove", {});
+    if (ok) {
+      if (scope === id) update({ scope: "" });
+      notify(`Removed ${label} from catalog`);
+    }
+    return ok;
   }
   return {
     ...view,
@@ -514,6 +596,11 @@ export function useStore() {
     settingsSection,
     setSettingsSection,
     catalogSummary,
+    suggestions,
+    enrolling,
+    enrollFolder,
+    pickLocalFolder,
+    removeFolder,
   };
 }
 export const Workspace = createContext<ReturnType<typeof useStore>>(null!);

@@ -31,9 +31,10 @@ pub fn run() {
             let cfg = ServiceConfig {
                 port: 47291,
                 db_path: Some(data_dir.join("catalog.db")),
-                demo_dir: Some(data_dir.join("sample-workspace")),
+                demo_dir: None,
                 static_dir: None,
-                seed_demo_if_empty: true,
+                seed_demo_if_empty: false,
+                prune_sample_dir: Some(data_dir.join("sample-workspace")),
                 fallback_ephemeral_port: true,
             };
 

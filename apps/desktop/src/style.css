@@ -1116,6 +1116,69 @@ summary {
     display: none;
   }
 }
+.group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 4px;
+}
+.onboard {
+  max-width: 520px;
+  margin: 56px auto 0;
+  padding: 28px 26px;
+  border-radius: var(--r-l);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--panel) 92%, transparent);
+  border: 1px solid var(--line);
+  text-align: center;
+}
+.onboard-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--raised) 85%, transparent);
+  border: 1px solid var(--line-strong);
+  margin-bottom: 14px;
+}
+.onboard h2 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 8px;
+}
+.onboard p {
+  margin: 0 auto 18px;
+  max-width: 400px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.onboard-actions {
+  justify-content: center;
+}
+.onboard-form {
+  margin-top: 14px;
+  text-align: left;
+}
+.onboard-picks {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.onboard-picks small {
+  display: block;
+  margin-bottom: 10px;
+  color: var(--faint);
+}
+.onboard-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
 @media (max-height: 720px) {
   .wavebox {
     padding: 10px 12px;

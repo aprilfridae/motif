@@ -28,6 +28,8 @@ pub struct ServiceConfig {
     pub static_dir: Option<PathBuf>,
     /// When true, only seeds `demo_dir` if the catalog has zero enrolled roots.
     pub seed_demo_if_empty: bool,
+    /// When set, removes any legacy auto-seeded roots located under this directory.
+    pub prune_sample_dir: Option<PathBuf>,
     /// When true, falls back to an OS-assigned localhost port if `port` is busy.
     pub fallback_ephemeral_port: bool,
 }
@@ -40,6 +42,7 @@ impl Default for ServiceConfig {
             demo_dir: None,
             static_dir: None,
             seed_demo_if_empty: false,
+            prune_sample_dir: None,
             fallback_ephemeral_port: false,
         }
     }
@@ -245,6 +248,113 @@ async fn get_audio_similar(
     }
 }
 
+fn audio_mime(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("flac") => "audio/flac",
+        Some("ogg") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("aif") | Some("aiff") => "audio/aiff",
+        _ => "audio/wav",
+    }
+}
+
+fn image_mime(path: &std::path::Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("svg") => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+async fn get_preview_file(
+    State(state): State<Arc<AppState>>,
+    AxumPath(revision_id): AxumPath<String>,
+) -> Response {
+    let preview = {
+        let broker = state.broker.lock().unwrap();
+        let grant = match broker.desktop_grant() {
+            Ok(g) => g,
+            Err(e) => return map_err(e).into_response(),
+        };
+        match broker.preview_audio(&grant, &revision_id) {
+            Ok(p) => p,
+            Err(e) => return map_err(e).into_response(),
+        }
+    };
+    let Some(mime) = image_mime(&preview.file_path) else {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported preview").into_response();
+    };
+    let Ok(meta) = std::fs::metadata(&preview.file_path) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response();
+    };
+    if meta.len() > 32 * 1024 * 1024 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "preview too large").into_response();
+    }
+    let Ok(buf) = std::fs::read(&preview.file_path) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "read failed").into_response();
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, max-age=60")
+        .header(header::CONTENT_LENGTH, buf.len().to_string())
+        .body(axum::body::Body::from(buf))
+        .unwrap()
+}
+
+async fn get_local_suggestions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let existing: Vec<PathBuf> = {
+        let broker = state.broker.lock().unwrap();
+        broker
+            .catalog()
+            .list_roots()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| PathBuf::from(String::from_utf8_lossy(&r.mount_path).into_owned()))
+            .collect()
+    };
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut out = Vec::new();
+    if let Some(home) = home {
+        let candidates = [
+            ("FL Studio", home.join("Documents").join("Image-Line")),
+            ("Music", home.join("Music")),
+            ("Downloads", home.join("Downloads")),
+            ("Desktop", home.join("Desktop")),
+            ("Documents", home.join("Documents")),
+            ("Pictures", home.join("Pictures")),
+            ("Movies", home.join("Movies")),
+            ("Videos", home.join("Videos")),
+        ];
+        for (label, path) in candidates {
+            if path.is_dir() && !existing.iter().any(|e| e == &path) {
+                out.push(json!({
+                    "label": label,
+                    "mount_path": path.to_string_lossy(),
+                }));
+            }
+        }
+    }
+    Json(json!({ "suggestions": out }))
+}
+
 async fn get_preview_audio(
     State(state): State<Arc<AppState>>,
     AxumPath(revision_id): AxumPath<String>,
@@ -265,6 +375,7 @@ async fn get_preview_audio(
     let Ok(mut file) = File::open(&preview.file_path) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response();
     };
+    let mime = audio_mime(&preview.file_path);
     let total = file.metadata().map(|m| m.len()).unwrap_or(preview.size_bytes);
     if total == 0 {
         return (StatusCode::NO_CONTENT, "").into_response();
@@ -289,7 +400,7 @@ async fn get_preview_audio(
         if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
             return Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, "audio/wav")
+                .header(header::CONTENT_TYPE, mime)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(
                     header::CONTENT_RANGE,
@@ -308,7 +419,7 @@ async fn get_preview_audio(
     }
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "audio/wav")
+        .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, buf.len().to_string())
         .body(axum::body::Body::from(buf))
@@ -318,23 +429,25 @@ async fn get_preview_audio(
 async fn post_roots_scan(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ScanBody>,
-) -> impl IntoResponse {
-    let broker = state.broker.lock().unwrap();
-    let targets = match body.root_id {
-        Some(id) if !id.is_empty() => vec![id],
-        _ => match broker.all_root_ids() {
-            Ok(ids) => ids,
-            Err(e) => return map_err(e).into_response(),
-        },
-    };
-    let mut reports = Vec::new();
-    for id in targets {
-        match broker.scan_root(&id) {
-            Ok(rep) => reports.push(rep),
-            Err(e) => return map_err(e).into_response(),
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let broker = state.broker.lock().unwrap();
+        let targets = match body.root_id {
+            Some(id) if !id.is_empty() => vec![id],
+            _ => broker.all_root_ids()?,
+        };
+        let mut reports = Vec::new();
+        for id in targets {
+            reports.push(broker.scan_root(&id)?);
         }
+        Ok::<_, BrokerError>(reports)
+    })
+    .await;
+    match res {
+        Ok(Ok(reports)) => Json(json!({ "ok": true, "reports": reports })).into_response(),
+        Ok(Err(e)) => map_err(e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    Json(json!({ "ok": true, "reports": reports })).into_response()
 }
 
 async fn post_root_online(
@@ -349,32 +462,54 @@ async fn post_root_online(
     }
 }
 
+async fn post_root_remove(
+    State(state): State<Arc<AppState>>,
+    AxumPath(root_id): AxumPath<String>,
+) -> impl IntoResponse {
+    let broker = state.broker.lock().unwrap();
+    match broker.remove_root(&root_id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => map_err(e).into_response(),
+    }
+}
+
 async fn post_root_enroll(
     State(state): State<Arc<AppState>>,
     Json(body): Json<EnrollRootBody>,
-) -> impl IntoResponse {
-    let broker = state.broker.lock().unwrap();
-    let path = PathBuf::from(&body.mount_path);
-    let probe = watch::OsVolumeProbe;
-    let token = match watch::VolumeProbe::probe_volume(&probe, &path) {
-        watch::VolumeState::Online { volume_token } => volume_token,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "folder unavailable" })),
-            )
-                .into_response()
-        }
-    };
-    if let Err(e) = broker
-        .catalog()
-        .enroll_root(&body.id, &body.label, body.mount_path.as_bytes(), &token, true)
-    {
-        return map_err(e.into()).into_response();
-    }
-    match broker.scan_root(&body.id) {
-        Ok(report) => Json(json!({ "ok": true, "report": report })).into_response(),
-        Err(e) => map_err(e).into_response(),
+) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let broker = state.broker.lock().unwrap();
+        let path = PathBuf::from(&body.mount_path);
+        let probe = watch::OsVolumeProbe;
+        let token = match watch::VolumeProbe::probe_volume(&probe, &path) {
+            watch::VolumeState::Online { volume_token } => volume_token,
+            watch::VolumeState::PermissionDenied(reason) => {
+                return Err(BrokerError::Invalid(format!(
+                    "Permission denied for folder: {reason}"
+                )));
+            }
+            watch::VolumeState::Offline => {
+                return Err(BrokerError::Invalid(
+                    "Folder not found or not readable on this computer".into(),
+                ));
+            }
+        };
+        let case_sensitive = !cfg!(any(target_os = "windows", target_os = "macos"));
+        broker.catalog().enroll_root(
+            &body.id,
+            &body.label,
+            body.mount_path.as_bytes(),
+            &token,
+            case_sensitive,
+        )?;
+        let report = broker.scan_root(&body.id)?;
+        Ok::<_, BrokerError>(report)
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => Json(json!({ "ok": true, "report": report })).into_response(),
+        Ok(Err(e)) => map_err(e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -398,6 +533,21 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         None => Broker::open_in_memory()?,
     };
 
+    if let Some(ref sample_dir) = cfg.prune_sample_dir {
+        let sample_prefix = sample_dir.to_string_lossy().to_string();
+        if let Ok(roots) = broker.catalog().list_roots() {
+            for r in roots {
+                let mp = String::from_utf8_lossy(&r.mount_path);
+                if mp.starts_with(&sample_prefix) {
+                    let _ = broker.remove_root(&r.id);
+                }
+            }
+        }
+        if sample_dir.exists() {
+            let _ = std::fs::remove_dir_all(sample_dir);
+        }
+    }
+
     if let Some(ref dir) = cfg.demo_dir {
         let should_seed = if cfg.seed_demo_if_empty {
             broker.all_root_ids().map(|r| r.is_empty()).unwrap_or(true)
@@ -417,15 +567,18 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
 
     let api = Router::new()
         .route("/api/v1/status", get(get_status))
+        .route("/api/v1/local/suggestions", get(get_local_suggestions))
         .route("/api/v1/search", get(get_search))
         .route("/api/v1/item/{revision_id}", get(get_item))
         .route("/api/v1/links/{revision_id}", get(get_links))
         .route("/api/v1/links/decision", post(post_link_decision))
         .route("/api/v1/audio/similar/{revision_id}", get(get_audio_similar))
         .route("/api/v1/preview/audio/{revision_id}", get(get_preview_audio))
+        .route("/api/v1/preview/file/{revision_id}", get(get_preview_file))
         .route("/api/v1/roots/scan", post(post_roots_scan))
         .route("/api/v1/roots/enroll", post(post_root_enroll))
         .route("/api/v1/roots/{root_id}/online", post(post_root_online))
+        .route("/api/v1/roots/{root_id}/remove", post(post_root_remove))
         .route("/api/v1/indexing/pause", post(post_indexing_pause))
         .with_state(state)
         .layer(

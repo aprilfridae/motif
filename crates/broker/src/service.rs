@@ -320,6 +320,11 @@ impl Broker {
         Ok(())
     }
 
+    pub fn remove_root(&self, root_id: &str) -> Result<()> {
+        self.catalog.remove_root(root_id)?;
+        Ok(())
+    }
+
     fn effective_roots(&self, grant: &Grant, requested_root: Option<&str>) -> Result<Vec<RootId>> {
         if grant.revoked {
             return Err(BrokerError::Unavailable);
@@ -1300,10 +1305,14 @@ impl Broker {
             "online"
         };
 
-        let preview_url = if ext.eq_ignore_ascii_case("wav") {
-            Some(format!("/api/v1/preview/audio/{rev_id}"))
-        } else {
-            None
+        let preview_url = match ext.to_ascii_lowercase().as_str() {
+            "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aif" | "aiff" => {
+                Some(format!("/api/v1/preview/audio/{rev_id}"))
+            }
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => {
+                Some(format!("/api/v1/preview/file/{rev_id}"))
+            }
+            _ => None,
         };
 
         Ok(Some(SearchItemDto {

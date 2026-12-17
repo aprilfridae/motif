@@ -11,6 +11,7 @@ import {
   FileMusic,
   Play,
   Box,
+  FolderPlus,
 } from "lucide-react";
 import { AudioTools, Player, Wave } from "./Audio";
 import {
@@ -25,7 +26,8 @@ import {
 } from "./store";
 import { Media } from "./Panels";
 import { SlideTabs } from "./fridae/SlideTabs";
-import { MotifMetaballLoader } from "./fridae/MotifBrand";
+import { Grow } from "./fridae/MorphPane";
+import { MotifLogo, MotifMetaballLoader } from "./fridae/MotifBrand";
 
 export function Preview({
   item,
@@ -111,6 +113,8 @@ export function Library() {
     grid = library && w.grid;
   const [width, resize] = useState(850);
   const [playing, requestPlay] = useState("");
+  const [showPathInput, setShowPathInput] = useState(false);
+  const [manualPath, setManualPath] = useState("");
   const items = results.items
     .map(w.withStatus)
     .filter((i) => matches(i, filters));
@@ -356,6 +360,80 @@ export function Library() {
           <button className="btn" onClick={w.reload}>
             {w.failure} · Retry
           </button>
+        ) : w.enrolling ? (
+          <div className="loading-stage">
+            <MotifMetaballLoader
+              size={58}
+              active
+              label={"Indexing " + w.enrolling}
+            />
+            <span>Indexing {w.enrolling}…</span>
+          </div>
+        ) : w.status && !w.roots.length ? (
+          <div className="onboard">
+            <div className="onboard-mark">
+              <MotifLogo size={40} />
+            </div>
+            <h2>Index your local files</h2>
+            <p>
+              Everything stays on this computer. Pick any local folder to index
+              audio, FL Studio projects, 3D models, images, and documents.
+            </p>
+            <div className="row onboard-actions">
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  const handled = await w.pickLocalFolder();
+                  if (!handled) setShowPathInput((v) => !v);
+                }}
+              >
+                <FolderPlus />
+                Choose folder…
+              </button>
+            </div>
+            <Grow open={showPathInput}>
+              <form
+                className="row filter onboard-form"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const ok = await w.enrollFolder(manualPath);
+                  if (ok) {
+                    setManualPath("");
+                    setShowPathInput(false);
+                  }
+                }}
+              >
+                <input
+                  className="fill"
+                  aria-label="Local folder path"
+                  placeholder="/Users/you/Music or C:\Users\you\Documents\Image-Line"
+                  value={manualPath}
+                  onChange={(e) => setManualPath(e.target.value)}
+                />
+                <button className="btn btn-primary" type="submit">
+                  Index
+                </button>
+              </form>
+            </Grow>
+            {w.suggestions.length > 0 && (
+              <div className="onboard-picks">
+                <small>Detected on this computer</small>
+                <div className="onboard-chips">
+                  {w.suggestions.map((s) => (
+                    <button
+                      key={s.mount_path}
+                      className="btn"
+                      title={s.mount_path}
+                      onClick={() => void w.enrollFolder(s.mount_path, s.label)}
+                    >
+                      <FolderPlus />
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
           !items.length &&
           (w.loading ? (

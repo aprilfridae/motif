@@ -43,8 +43,8 @@ jobs:
       matrix:
         include:
           - platform: macos-15
-            args: "--target universal-apple-darwin"
-            label: macos-universal
+            args: "--target aarch64-apple-darwin"
+            label: macos-arm64
           - platform: windows-latest
             args: ""
             label: windows-x64
@@ -77,7 +77,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ startsWith(matrix.platform, 'macos-') && 'aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -104,7 +104,7 @@ jobs:
             Self-contained local-first creative media catalog, audio audition, and provenance tracker with the embedded Rust/SQLite engine bundled inside the app — plus verified auto-updates and instant LAN/Tailscale live UI sync.
 
             ### Downloads
-            - **macOS (Apple Silicon + Intel):** `Motif_*_universal.dmg` (auto-updates use `Motif_universal.app.tar.gz`)
+            - **macOS (Apple Silicon):** `Motif_*_aarch64.dmg` (auto-updates use `Motif_aarch64.app.tar.gz`)
             - **Windows (x64):** `Motif_*_x64-setup.exe` or `Motif_*_x64_en-US.msi`
             - **Linux (x64):** `Motif_*_amd64.AppImage` or `Motif_*_amd64.deb`
           releaseDraft: ${{ inputs.draft == true }}

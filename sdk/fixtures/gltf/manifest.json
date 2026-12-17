@@ -1,0 +1,9 @@
+{
+  "id": "community.gltf",
+  "version": "0.1.0",
+  "api": "motif:reader@1.0.0",
+  "entry": "reader.wasm",
+  "extensions": ["gltf"],
+  "inputs": ["file.read-range"],
+  "outputs": ["fact", "reference"]
+}

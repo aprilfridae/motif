@@ -1,0 +1,17 @@
+[package]
+name = "motif-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic release-mode performance benchmark suite for Motif"
+
+[dependencies]
+blake3 = "1.5"
+broker = { path = "../broker" }
+catalog = { path = "../catalog" }
+hound = "3.5"
+query = { path = "../query" }
+rusqlite = { version = "0.34", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+watch = { path = "../watch" }

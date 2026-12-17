@@ -1,0 +1,13 @@
+{
+  "input": "MOTIF example",
+  "expected": {
+    "facts": [{"id":"magic","anchor":"byte:0","key":"format","value":"MOTIF","confidence":1.0}],
+    "references": [],
+    "segments": [],
+    "previews": [],
+    "status": "Complete"
+  },
+  "malformed": "WRONG",
+  "truncated": "MO",
+  "checks": ["determinism", "out-of-bounds", "aggregate-limit", "malformed", "truncated"]
+}

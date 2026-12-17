@@ -1,0 +1,1092 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Motif — Distinct Panel Architecture Mockups</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0b0c;
+    --side: #0f0f10;
+    --panel: #111112;
+    --raised: #18181a;
+    --text: #ececed;
+    --dim: #a0a0a4;
+    --faint: #7c7c82;
+    --line: rgba(236, 236, 237, 0.08);
+    --line-strong: rgba(236, 236, 237, 0.14);
+    --outline: rgba(236, 236, 237, 0.24);
+    --hover: rgba(236, 236, 237, 0.05);
+    --press: rgba(236, 236, 237, 0.09);
+    --accent: #8cb9ff;
+    --ok: #7ce0a3;
+    --warn: #e5a23c;
+    --sheen: linear-gradient(180deg, rgba(255,255,255,0.045) 0%, transparent 48%);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --r-s: 8px;
+    --r-m: 12px;
+    --r-l: 16px;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: #070708;
+    color: var(--text);
+    font: 13.5px/1.45 var(--sans);
+    letter-spacing: -0.015em;
+    -webkit-font-smoothing: antialiased;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+  }
+  svg { display: block; flex: none; }
+
+  /* Outer presentation chrome */
+  .studio {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 12px 18px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .studio-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .studio-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .studio-title h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .studio-title span {
+    font-size: 12px;
+    color: var(--dim);
+  }
+
+  /* Concept switcher pills */
+  .concept-bar {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 11px;
+    background: var(--panel);
+    border: 1px solid var(--line-strong);
+  }
+  .concept-hi {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 0;
+    border-radius: 8px;
+    background: var(--sheen), rgba(236, 236, 237, 0.11);
+    box-shadow: inset 0 0 0 1px rgba(236, 236, 237, 0.12);
+    transition: transform 240ms var(--ease), width 240ms var(--ease);
+    pointer-events: none;
+  }
+  .concept-btn {
+    position: relative;
+    z-index: 1;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--dim);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: color 150ms ease;
+  }
+  .concept-btn:hover, .concept-btn.on { color: var(--text); }
+  .concept-btn.on { font-weight: 500; }
+  .rec-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(140, 185, 255, 0.14);
+    color: var(--accent);
+    border: 1px solid rgba(140, 185, 255, 0.25);
+  }
+
+  .concept-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 14px;
+    border-radius: var(--r-m);
+    background: var(--sheen), var(--panel);
+    border: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--dim);
+  }
+  .concept-note b { color: var(--text); font-weight: 550; }
+  .panel-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--faint);
+    white-space: nowrap;
+  }
+  .panel-hint kbd {
+    font: 500 10.5px/1 var(--sans);
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--line-strong);
+    color: var(--dim);
+  }
+
+  /* Simulated Motif Desktop Window */
+  .window {
+    height: min(560px, calc(100vh - 140px));
+    min-height: 490px;
+    border-radius: 16px;
+    overflow: hidden;
+    background: var(--bg);
+    border: 1px solid var(--line-strong);
+    box-shadow: 0 28px 80px -24px rgba(0,0,0,0.85);
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    transition: grid-template-columns 260ms var(--ease);
+  }
+  .window.compact-rail {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+
+  /* Sidebar */
+  .side {
+    position: relative;
+    background: var(--side);
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Fridae SideHead with twinkling sky */
+  .side-top {
+    position: relative;
+    isolation: isolate;
+    flex: none;
+    height: 50px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0 10px;
+  }
+  .sky {
+    position: absolute;
+    inset: 0 0 1px;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+    background:
+      radial-gradient(70% 160% at 0% 0%, rgba(76, 114, 178, 0.32), transparent 72%),
+      radial-gradient(60% 170% at 100% 0%, rgba(92, 128, 194, 0.28), transparent 72%),
+      linear-gradient(100deg, rgba(64, 96, 152, 0.22), rgba(74, 108, 166, 0.22));
+    -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 52%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 0, #000 52%, transparent 100%);
+  }
+  .sky::after {
+    content: "";
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    border-radius: 50%;
+    box-shadow:
+      18px 8px 0 rgba(255,255,255,0.55), 54px 16px 0 rgba(255,255,255,0.35),
+      92px 6px 0 rgba(255,255,255,0.6), 140px 14px 0 rgba(255,255,255,0.45),
+      182px 9px 0 rgba(255,255,255,0.65), 210px 21px 0 rgba(255,255,255,0.35),
+      34px 26px 0 rgba(255,255,255,0.4), 165px 28px 0 rgba(255,255,255,0.4),
+      118px 22px 0 rgba(255,255,255,0.3);
+    animation: twinkle 4s ease-in-out infinite;
+  }
+  @keyframes twinkle { 0%,100% { opacity: 0.9; } 50% { opacity: 0.3; } }
+  .sh-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: grid;
+    place-items: center;
+    color: var(--dim);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .sh-btn:hover { background: var(--hover); color: var(--text); }
+  .sh-btn.dim { opacity: 0.32; pointer-events: none; }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 7px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 14.5px;
+    letter-spacing: -0.02em;
+  }
+  .brand span { line-height: 1; transform: translateY(-0.5px); }
+
+  /* Sidebar search morph capsule */
+  .sb-morph {
+    margin: 2px 10px 6px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line-strong);
+    background: var(--sheen), rgba(17,17,18,0.85);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--dim);
+    font-size: 12.5px;
+    flex: none;
+  }
+  .sb-morph kbd {
+    margin-left: auto;
+    font: 500 10px/1 var(--sans);
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--line-strong);
+    color: var(--dim);
+  }
+
+  /* Sidebar body (swaps per distinct panel!) */
+  .side-body {
+    position: relative;
+    isolation: isolate;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    animation: panelIn 220ms var(--ease) both;
+  }
+  @keyframes panelIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: none; }
+  }
+  .grp {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    color: var(--faint);
+    margin: 12px 9px 5px;
+    text-transform: none;
+  }
+  .grp:first-child { margin-top: 4px; }
+  .s-item {
+    position: relative;
+    z-index: 1;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--dim);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .s-item:hover { background: var(--hover); color: var(--text); }
+  .s-item.on {
+    color: var(--text);
+    font-weight: 500;
+    background: var(--sheen), rgba(236,236,237,0.09);
+    box-shadow: inset 0 0 0 1px rgba(236,236,237,0.11);
+  }
+  .s-item small {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--faint);
+    font-family: var(--mono);
+  }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-left: auto; }
+  .dot.warn { background: var(--warn); }
+  .dot.ok { background: var(--ok); }
+
+  /* Compact icon rail (Concept B on Links/Storage/Settings) */
+  .rail-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    height: 100%;
+    padding: 12px 0;
+    gap: 8px;
+  }
+  .rail-logo {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    margin-bottom: 10px;
+  }
+  .rail-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    display: grid;
+    place-items: center;
+    color: var(--dim);
+    position: relative;
+    transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease);
+  }
+  .rail-btn:hover { background: var(--hover); color: var(--text); }
+  .rail-btn.on {
+    color: var(--text);
+    background: var(--sheen), rgba(236,236,237,0.11);
+    box-shadow: inset 0 0 0 1px rgba(236,236,237,0.13);
+  }
+  .rail-btn:active { transform: scale(0.95); }
+
+  /* Bottom Fridae Foot Dock (Concept A & B-Library) */
+  .side-foot {
+    flex: none;
+    padding: 9px 10px 10px;
+    border-top: 1px solid var(--line);
+  }
+  .foot-seg {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid var(--line-strong);
+  }
+  .foot-hi {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 0;
+    border-radius: 999px;
+    background: var(--sheen), rgba(236,236,237,0.12);
+    box-shadow: inset 0 0 0 1px rgba(236,236,237,0.11), 0 1px 2px rgba(0,0,0,0.3);
+    transition: transform 230ms var(--ease), width 230ms var(--ease);
+    pointer-events: none;
+  }
+  .foot-btn {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 0;
+    height: 30px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    color: var(--dim);
+    transition: color 140ms ease;
+  }
+  .foot-btn:hover, .foot-btn.on { color: var(--text); }
+
+  /* Main Stage */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+  .topbar {
+    flex: none;
+    height: 50px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: var(--sheen), rgba(11,11,12,0.88);
+  }
+  .topbar strong { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; }
+  .spacer { flex: 1; }
+
+  /* Concept C top floating panel switcher */
+  .top-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--sheen), rgba(24,24,26,0.78);
+    border: 1px solid var(--line-strong);
+  }
+  .top-pill-hi {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 0;
+    border-radius: 999px;
+    background: var(--sheen), rgba(236,236,237,0.12);
+    box-shadow: inset 0 0 0 1px rgba(236,236,237,0.12);
+    transition: transform 230ms var(--ease), width 230ms var(--ease);
+    pointer-events: none;
+  }
+  .top-pill-btn {
+    position: relative;
+    z-index: 1;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--dim);
+    transition: color 140ms ease;
+  }
+  .top-pill-btn:hover, .top-pill-btn.on { color: var(--text); }
+  .top-pill-btn.on { font-weight: 500; }
+
+  /* Stage content */
+  .stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  .canvas {
+    flex: 1;
+    min-width: 0;
+    padding: 16px 22px 20px;
+    overflow-y: auto;
+    animation: panelIn 240ms var(--ease) both;
+  }
+
+  /* Segmented subtabs (for Concept B full-bleed panels & internal tabs) */
+  .subtabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid var(--line-strong);
+    margin-bottom: 14px;
+  }
+  .subtab {
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    color: var(--dim);
+  }
+  .subtab.on {
+    color: var(--text);
+    font-weight: 500;
+    background: var(--sheen), rgba(236,236,237,0.11);
+    box-shadow: inset 0 0 0 1px rgba(236,236,237,0.1);
+  }
+
+  /* Library grid */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .tile {
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .tile.on { background: var(--press); border-color: var(--line-strong); }
+  .thumb {
+    height: 110px;
+    border-radius: 9px;
+    background: var(--sheen), #151517;
+    border: 1px solid var(--line);
+    display: grid;
+    place-items: center;
+    position: relative;
+    color: var(--faint);
+  }
+  .badge {
+    position: absolute;
+    right: 7px;
+    bottom: 7px;
+    font: 500 10px/1 var(--mono);
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(11,11,12,0.82);
+    border: 1px solid var(--line);
+    color: var(--text);
+  }
+  .tile b { display: block; margin: 8px 3px 2px; font-size: 13px; font-weight: 550; }
+  .tile small { margin: 0 3px; font-size: 11.5px; color: var(--dim); }
+
+  /* Floating Composer */
+  .composer {
+    margin-top: 16px;
+    padding: 9px 12px;
+    border-radius: 15px;
+    background: var(--sheen), rgba(17,17,18,0.85);
+    border: 1px solid var(--outline);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--faint);
+    font-size: 13px;
+  }
+  .send-dot {
+    margin-left: auto;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--text);
+    color: var(--bg);
+    display: grid;
+    place-items: center;
+  }
+
+  /* Inspector SideDrawer stub */
+  .drawer {
+    width: 248px;
+    flex: none;
+    border-left: 1px solid var(--line);
+    background: var(--sheen), rgba(17,17,18,0.86);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    position: relative;
+  }
+  .drawer-tab {
+    position: absolute;
+    left: -15px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 15px;
+    height: 64px;
+    border-radius: 9px 0 0 9px;
+    background: var(--panel);
+    border: 1px solid var(--line-strong);
+    border-right: 0;
+    display: grid;
+    place-items: center;
+    color: var(--dim);
+    font-size: 11px;
+  }
+  .kv { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; }
+  .kv span { color: var(--dim); }
+
+  /* Links Graph Panel */
+  .graph-box {
+    position: relative;
+    height: 270px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background-color: #0e0e10;
+    background-image: radial-gradient(rgba(236,236,237,0.12) 0.85px, transparent 1px);
+    background-size: 18px 18px;
+    margin-bottom: 12px;
+    overflow: hidden;
+  }
+  .g-node {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    padding: 9px 12px;
+    min-width: 150px;
+    border-radius: 10px;
+    background: var(--sheen), #17171a;
+    border: 1px solid var(--line-strong);
+    font-size: 12px;
+    box-shadow: 0 10px 24px -14px rgba(0,0,0,0.8);
+  }
+  .g-node.focus {
+    border-color: rgba(140,185,255,0.55);
+    box-shadow: 0 0 0 1px rgba(140,185,255,0.18);
+  }
+  .g-node small { display: block; color: var(--dim); font-size: 11px; margin-top: 2px; }
+
+  /* Storage Panel */
+  .hero {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 16px 18px;
+    border-radius: 14px;
+    background: var(--sheen), var(--panel);
+    border: 1px solid var(--line-strong);
+    margin-bottom: 12px;
+  }
+  .mb-box {
+    width: 68px;
+    height: 68px;
+    border-radius: 16px;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 42%, rgba(140,185,255,0.12), rgba(11,11,12,0.96) 72%);
+    border: 1px solid var(--line);
+    flex: none;
+  }
+  .bar-track {
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    overflow: hidden;
+    margin: 8px 0 6px;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 82%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--accent), #e6eeff);
+  }
+  .card {
+    padding: 13px 15px;
+    border-radius: 12px;
+    background: var(--sheen), var(--panel);
+    border: 1px solid var(--line);
+    margin-bottom: 9px;
+  }
+  .card-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .switch {
+    width: 30px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--accent);
+    position: relative;
+    flex: none;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--bg);
+  }
+  .switch.off { background: var(--line-strong); }
+  .switch.off::after { right: auto; left: 2px; background: var(--dim); }
+
+  .meter {
+    display: flex;
+    height: 8px;
+    border-radius: 999px;
+    overflow: hidden;
+    gap: 2px;
+    margin: 10px 0 8px;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 11.5px;
+    color: var(--dim);
+  }
+  .legend i {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 5px;
+    vertical-align: -1px;
+  }
+
+  /* Metaball motion */
+  .mb-cluster { transform-origin: 60px 60px; animation: spin 11s cubic-bezier(0.42,0.04,0.58,0.96) infinite; }
+  .mb-node { fill: var(--text); transform-box: fill-box; transform-origin: center; }
+  .l1 .ni { animation: pin 2.6s var(--ease) infinite 0s; }
+  .l2 .ni { animation: pin 2.6s var(--ease) infinite -0.86s; }
+  .l3 .ni { animation: pin 2.6s var(--ease) infinite -1.73s; }
+  .l1 .no { animation: pout 2.6s ease-in-out infinite 0s; }
+  .l2 .no { animation: pout 2.6s ease-in-out infinite -0.86s; }
+  .l3 .no { animation: pout 2.6s ease-in-out infinite -1.73s; }
+  .l1 .wl { animation: wl 2.9s ease-in-out infinite 0s; }
+  .l2 .wl { animation: wl 2.9s ease-in-out infinite -0.96s; }
+  .l3 .wl { animation: wl 2.9s ease-in-out infinite -1.93s; }
+  .l1 .wr { animation: wr 2.9s ease-in-out infinite -0.25s; }
+  .l2 .wr { animation: wr 2.9s ease-in-out infinite -1.21s; }
+  .l3 .wr { animation: wr 2.9s ease-in-out infinite -2.18s; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pin { 0%,100% { transform: translate(0,0); } 45% { transform: translate(0,-6px); } 75% { transform: translate(0,4px); } }
+  @keyframes pout { 0%,100% { transform: translate(0,0); } 42% { transform: translate(0,8px); } 78% { transform: translate(0,-4px); } }
+  @keyframes wl { 0%,100% { transform: translate(0,0); } 40% { transform: translate(7px,-4px); } 72% { transform: translate(-6px,5px); } }
+  @keyframes wr { 0%,100% { transform: translate(0,0); } 40% { transform: translate(-7px,-4px); } 72% { transform: translate(6px,5px); } }
+</style>
+</head>
+<body>
+<div class="studio">
+  <div class="studio-top">
+    <div class="studio-title">
+      <svg width="20" height="20" viewBox="0 0 1080 1080" fill="currentColor">
+        <path fill-rule="evenodd" d="m532.27 13c78.07-1.91 143.61 79.23 114.43 155.45-8 20.87-20.87 39.8-38.5 53.72-9.22 7.29-22 11.51-29.58 20.53-12.21 14.49-9.08 42.08 6.78 52.56 28.98 19.13 67.05 7.15 88.43-17.97 15.57-18.3 12.78-38.92 16.74-61.07 2.59-14.6 9.08-28.75 17.08-41.11 47.66-73.68 165.62-69.15 202.94 12.39 33.68 73.57-15.8 162.85-98.39 167.66-51.79 3.02-84.7-40.34-133.28 2.65-25.25 22.35-18.9 51.99-27.47 81.43-13.86 47.54-60.27 80.65-109.07 81.56-50.88 0.92-97.09-31.17-113.2-79.6-11.16-33.51-0.57-60.36-32.66-84.7-46.86-35.56-76.84 5.04-126.01 3.93-80.71-1.85-135.21-89.68-103.43-163.2 36.81-85.24 150.72-95.83 203.76-19.93 9.83 14.07 16.2 30.64 18.96 47.55 3.16 19.13 1.74 36.7 14.5 52.76 20.47 25.82 60.87 39.8 88.8 17.76 14.57-11.5 15.23-35.93 4.3-50.13-5.47-7.09-14.78-10.94-22.21-15.61-13.75-8.57-26.25-19.98-35.42-33.36-51.53-75.22 1.11-181.08 92.5-183.27zm397.37 359.44c103.49-16.03 177.34 102.38 111.43 186.29-28.5 36.27-76.53 53.18-121.42 42.19-20.5-5.04-37.87-20.95-59.39-21.15-31.75-0.32-71.58 25.88-70.19 60.78 0.69 17.03 17.94 29.93 34.63 27.85 12.98-1.63 24.37-14.52 36.32-19.62 33.94-14.43 73.26-12.04 105.2 6.21 66.51 37.95 78.75 135.4 21.95 187.65-55.46 51.02-149.5 35.76-184.09-31.86-7.09-13.89-10.93-29.18-12.55-44.61-1.03-9.86 0.57-21.9-4.05-30.98-6.94-13.67-27.58-19.53-40.45-12.36-29.73 16.57-39.63 52.76-31.26 84.48 7.83 29.8 31.46 37.43 51.24 57.22 14.98 14.98 26.42 33.08 32.37 53.58 27.48 94.67-68.89 175.44-158.09 138.97-64.32-26.28-90.83-110.69-53.56-169.29 22.18-34.85 59.54-44.41 59.02-92.44-0.62-61.33-51.7-62.5-76.61-108.33-38.04-69.9 6.69-160.83 85.87-172.02 18.33-2.59 37.95-0.2 55.37 5.89 10.96 3.84 20.5 10.51 31.23 14.69 21.64 8.37 47.69 0.6 65.29-13.27 27.56-21.72 20.27-46.23 31.43-75.42 14.55-38.06 49.62-68.13 90.31-74.45zm-807.32 2.34c51.08-3.73 97.57 27.87 116.67 74.45 10.43 25.42 6.89 53.32 29.98 72.43 18.03 14.92 43 23.57 66.26 17.45 9.05-2.39 17.11-8.37 25.62-12.13 14.95-6.63 31.23-10.79 47.66-11.04 82.22-1.14 141.36 85.75 109.38 161.97-21.61 51.47-79.43 55.74-80.23 115.39-0.65 49.34 33.46 54.49 57.12 88.29 40.85 58.33 19.75 143.06-45.07 173.44-95.52 44.78-195.8-50.54-158.67-148.3 6.6-17.4 17.45-33.43 31.66-45.53 19.9-16.94 39.26-26.65 46.43-53.84 7.78-29.49-1.08-63.37-28.21-79.29-14.52-8.51-36.53-2.39-43.19 13.95-4.33 10.59-0.68 22.95-2.08 34.05-1.79 13.98-6.03 27.14-11.87 39.92-29.67 64.86-116.7 85.67-173.9 44.76-69.61-49.8-61.13-148.74 7.54-194.29 30.41-20.19 70.98-22.01 104.55-9.68 12.5 4.61 24.57 17.34 38.01 18.11 17.99 1.02 33.54-14.64 32.74-32.26-1.48-33.85-38.44-59.39-70.38-59.47-20.96-0.03-35.99 13.89-55.06 19.9-40.55 12.81-85.67 3.53-116.7-26.08-73.46-70.01-29.64-194.8 71.74-202.2z"/>
+      </svg>
+      <h1>Motif · Panel Architecture Mockups</h1>
+      <span>Interactive — click between Library, Links, Storage &amp; Settings inside each concept</span>
+    </div>
+    <div class="concept-bar" id="conceptBar">
+      <span class="concept-hi" id="conceptHi"></span>
+      <button class="concept-btn on" data-c="A">Concept A · Fridae Native Dock <span class="rec-tag">Recommended</span></button>
+      <button class="concept-btn" data-c="B">Concept B · Full-Bleed + Icon Rail</button>
+      <button class="concept-btn" data-c="C">Concept C · Top Floating Switcher</button>
+    </div>
+  </div>
+
+  <div class="concept-note" id="conceptNote"></div>
+
+  <div class="window" id="win"></div>
+</div>
+
+<script>
+const LOGO = `<svg width="19" height="19" viewBox="0 0 1080 1080" fill="currentColor"><path fill-rule="evenodd" d="m532.27 13c78.07-1.91 143.61 79.23 114.43 155.45-8 20.87-20.87 39.8-38.5 53.72-9.22 7.29-22 11.51-29.58 20.53-12.21 14.49-9.08 42.08 6.78 52.56 28.98 19.13 67.05 7.15 88.43-17.97 15.57-18.3 12.78-38.92 16.74-61.07 2.59-14.6 9.08-28.75 17.08-41.11 47.66-73.68 165.62-69.15 202.94 12.39 33.68 73.57-15.8 162.85-98.39 167.66-51.79 3.02-84.7-40.34-133.28 2.65-25.25 22.35-18.9 51.99-27.47 81.43-13.86 47.54-60.27 80.65-109.07 81.56-50.88 0.92-97.09-31.17-113.2-79.6-11.16-33.51-0.57-60.36-32.66-84.7-46.86-35.56-76.84 5.04-126.01 3.93-80.71-1.85-135.21-89.68-103.43-163.2 36.81-85.24 150.72-95.83 203.76-19.93 9.83 14.07 16.2 30.64 18.96 47.55 3.16 19.13 1.74 36.7 14.5 52.76 20.47 25.82 60.87 39.8 88.8 17.76 14.57-11.5 15.23-35.93 4.3-50.13-5.47-7.09-14.78-10.94-22.21-15.61-13.75-8.57-26.25-19.98-35.42-33.36-51.53-75.22 1.11-181.08 92.5-183.27zm397.37 359.44c103.49-16.03 177.34 102.38 111.43 186.29-28.5 36.27-76.53 53.18-121.42 42.19-20.5-5.04-37.87-20.95-59.39-21.15-31.75-0.32-71.58 25.88-70.19 60.78 0.69 17.03 17.94 29.93 34.63 27.85 12.98-1.63 24.37-14.52 36.32-19.62 33.94-14.43 73.26-12.04 105.2 6.21 66.51 37.95 78.75 135.4 21.95 187.65-55.46 51.02-149.5 35.76-184.09-31.86-7.09-13.89-10.93-29.18-12.55-44.61-1.03-9.86 0.57-21.9-4.05-30.98-6.94-13.67-27.58-19.53-40.45-12.36-29.73 16.57-39.63 52.76-31.26 84.48 7.83 29.8 31.46 37.43 51.24 57.22 14.98 14.98 26.42 33.08 32.37 53.58 27.48 94.67-68.89 175.44-158.09 138.97-64.32-26.28-90.83-110.69-53.56-169.29 22.18-34.85 59.54-44.41 59.02-92.44-0.62-61.33-51.7-62.5-76.61-108.33-38.04-69.9 6.69-160.83 85.87-172.02 18.33-2.59 37.95-0.2 55.37 5.89 10.96 3.84 20.5 10.51 31.23 14.69 21.64 8.37 47.69 0.6 65.29-13.27 27.56-21.72 20.27-46.23 31.43-75.42 14.55-38.06 49.62-68.13 90.31-74.45zm-807.32 2.34c51.08-3.73 97.57 27.87 116.67 74.45 10.43 25.42 6.89 53.32 29.98 72.43 18.03 14.92 43 23.57 66.26 17.45 9.05-2.39 17.11-8.37 25.62-12.13 14.95-6.63 31.23-10.79 47.66-11.04 82.22-1.14 141.36 85.75 109.38 161.97-21.61 51.47-79.43 55.74-80.23 115.39-0.65 49.34 33.46 54.49 57.12 88.29 40.85 58.33 19.75 143.06-45.07 173.44-95.52 44.78-195.8-50.54-158.67-148.3 6.6-17.4 17.45-33.43 31.66-45.53 19.9-16.94 39.26-26.65 46.43-53.84 7.78-29.49-1.08-63.37-28.21-79.29-14.52-8.51-36.53-2.39-43.19 13.95-4.33 10.59-0.68 22.95-2.08 34.05-1.79 13.98-6.03 27.14-11.87 39.92-29.67 64.86-116.7 85.67-173.9 44.76-69.61-49.8-61.13-148.74 7.54-194.29 30.41-20.19 70.98-22.01 104.55-9.68 12.5 4.61 24.57 17.34 38.01 18.11 17.99 1.02 33.54-14.64 32.74-32.26-1.48-33.85-38.44-59.39-70.38-59.47-20.96-0.03-35.99 13.89-55.06 19.9-40.55 12.81-85.67 3.53-116.7-26.08-73.46-70.01-29.64-194.8 71.74-202.2z"/></svg>`;
+
+const ICONS = {
+  library: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>`,
+  links: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M10.8 7.2 6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9"/></svg>`,
+  storage: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>`,
+  settings: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  search: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`,
+  back: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3.5M7.5 4 3.5 8l4 4"/></svg>`,
+  fwd: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h9.5M8.5 4l4 4-4 4"/></svg>`,
+  up: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>`
+};
+
+const NOTES = {
+  A: `<div><b>Concept A · Fridae Native Dock</b> — Matches Fridae 1:1. The bottom 4-icon sliding pill swaps the <i>entire</i> sidebar + main canvas between <b>Library</b>, <b>Links</b>, <b>Storage</b>, and <b>Settings</b>. Library's sidebar only shows media types &amp; collections.</div>`,
+  B: `<div><b>Concept B · Full-Bleed Panels + Compact Rail</b> — Library keeps its full sidebar; switching to <b>Links</b>, <b>Storage</b>, or <b>Settings</b> collapses the sidebar into a sleek 60px icon rail with inline <code>SlideTabs</code> at the top for maximum graph &amp; analytics width.</div>`,
+  C: `<div><b>Concept C · Top Floating Switcher</b> — Removes the bottom dock entirely. A frosted pill centered in the top bar switches between <b>Library</b>, <b>Links</b>, <b>Storage</b>, and <b>Settings</b>, each with its own dedicated sidebar and zero clutter at the bottom.</div>`
+};
+
+const PANELS = [
+  { id: "library", label: "Library" },
+  { id: "links", label: "Links" },
+  { id: "storage", label: "Storage" },
+  { id: "settings", label: "Settings" }
+];
+
+let state = { concept: "A", panel: "library", sub: { library: "All files", links: "Graph map", storage: "Overview", settings: "Extensions & Readers" } };
+
+function sideHead() {
+  return `<div class="side-top">
+    <div class="sky"></div>
+    <button class="sh-btn" title="Back">${ICONS.back}</button>
+    <div class="brand">${LOGO}<span>motif</span></div>
+    <button class="sh-btn dim" title="Forward">${ICONS.fwd}</button>
+  </div>`;
+}
+
+function footDock() {
+  return `<div class="side-foot">
+    <div class="foot-seg" id="footSeg">
+      <span class="foot-hi" id="footHi"></span>
+      ${PANELS.map(p => `<button class="foot-btn ${state.panel===p.id?"on":""}" data-panel="${p.id}" title="${p.label}">${ICONS[p.id]}</button>`).join("")}
+    </div>
+  </div>`;
+}
+
+function sidebarBody(panel) {
+  if (panel === "library") {
+    return `
+      <div class="sb-morph">${ICONS.search}<span>Quick search</span><kbd>Ctrl K</kbd></div>
+      <div class="side-body">
+        <div class="grp">Media</div>
+        ${["All files","Audio","Video","3D","Design","Documents"].map(x => `<button class="s-item ${state.sub.library===x?"on":""}" data-sub="${x}"><span>${x}</span><small>${x==="All files"?19:x==="Audio"?9:x==="Design"?3:x==="3D"?2:x==="Video"?2:3}</small></button>`).join("")}
+        <div class="grp">Collections</div>
+        <button class="s-item"><span>Studio SSD</span><small>17</small></button>
+        <button class="s-item"><span>Archive</span><small>2</small></button>
+      </div>`;
+  }
+  if (panel === "links") {
+    return `
+      <div class="sb-morph">${ICONS.search}<span>Filter relationships…</span></div>
+      <div class="side-body">
+        <div class="grp">Relationship Views</div>
+        ${["Graph map","Edge list","Review queue","Unresolved"].map(x => `<button class="s-item ${state.sub.links===x?"on":""}" data-sub="${x}"><span>${x}</span>${x==="Unresolved"?'<span class="dot warn"></span>':""}</button>`).join("")}
+        <div class="grp">Link Confidence</div>
+        <button class="s-item"><span>Recorded</span><small>6</small></button>
+        <button class="s-item"><span>Inferred</span><small>2</small></button>
+        <button class="s-item"><span>Manual pins</span><small>1</small></button>
+        <div class="grp">Linked Projects</div>
+        <button class="s-item"><span>North mix.flp</span><small>4</small></button>
+        <button class="s-item"><span>Orbit.gltf</span><small>3</small></button>
+        <button class="s-item"><span>North edit.prproj</span><small>2</small></button>
+      </div>`;
+  }
+  if (panel === "storage") {
+    return `
+      <div class="side-body">
+        <div class="grp">Storage &amp; Indexing</div>
+        ${["Overview","Drives & Locations","Pipeline Stages","Needs Attention"].map(x => `<button class="s-item ${state.sub.storage===x?"on":""}" data-sub="${x}"><span>${x}</span>${x==="Needs Attention"?'<small style="color:var(--warn)">1</small>':""}</button>`).join("")}
+        <div class="grp">Mounted Volumes</div>
+        <button class="s-item"><span>Studio SSD</span><span class="dot"></span></button>
+        <button class="s-item"><span>Archive</span><span class="dot"></span></button>
+        <div class="grp">Catalog Footprint</div>
+        <div class="card" style="margin:4px 2px;padding:10px 11px;">
+          <div class="kv"><span>Indexed</span><b>19 files</b></div>
+          <div class="kv"><span>SQLite WAL</span><b>4.2 MB</b></div>
+          <div class="kv"><span>Peak Cache</span><b>1.8 MB</b></div>
+        </div>
+      </div>`;
+  }
+  return `
+    <div class="sb-morph">${ICONS.search}<span>Search settings…</span></div>
+    <div class="side-body">
+      <div class="grp">Preferences</div>
+      ${["General","Appearance","Extensions & Readers","Host Connections","Shortcuts","About"].map(x => `<button class="s-item ${state.sub.settings===x?"on":""}" data-sub="${x}"><span>${x}</span></button>`).join("")}
+    </div>`;
+}
+
+function mainContent(panel, compactTabs) {
+  const tabsHtml = (items, cur) => compactTabs ? `<div class="subtabs">${items.map(t => `<button class="subtab ${t===cur?"on":""}" data-sub="${t}">${t}</button>`).join("")}</div>` : "";
+  if (panel === "library") {
+    return `<div class="stage">
+      <div class="canvas">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
+          <b>${state.sub.library}</b><span style="color:var(--dim);font-size:12px;">19 files</span>
+          <span class="spacer"></span>
+          <span style="font-size:11.5px;color:var(--faint);">Clean Library — Links, Storage &amp; Settings moved to own panels</span>
+        </div>
+        <div class="grid">
+          <div class="tile on"><div class="thumb"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="m12 2 10 6-10 6L2 8l10-6Z"/><path d="m2 14 10 6 10-6"/></svg><span class="badge">PNG</span></div><b>Orbit_001.png</b><small>design · 1 KB</small></div>
+          <div class="tile"><div class="thumb"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg><span class="badge">MP4</span></div><b>North · Final.mp4</b><small>video · 1 KB</small></div>
+          <div class="tile"><div class="thumb"><svg width="64" height="64" viewBox="-40 -40 80 80" fill="none" stroke="currentColor" stroke-width="0.9"><ellipse rx="28" ry="12" transform="rotate(20)"/><ellipse rx="28" ry="12" transform="rotate(60)"/><ellipse rx="28" ry="12" transform="rotate(100)"/><ellipse rx="28" ry="12" transform="rotate(140)"/></svg><span class="badge">3D · GLTF</span></div><b>Orbit.gltf</b><small>3d · 2 KB</small></div>
+          <div class="tile"><div class="thumb"><svg width="78%" height="44" viewBox="0 0 40 40" fill="#8cb9ff">${Array.from({length:24},(_,i)=>`<rect x="${i*1.65}" y="${20-Math.abs(Math.sin(i*0.6))*15}" width="1" height="${Math.abs(Math.sin(i*0.6))*30+3}" rx="0.5" opacity="${i<9?0.9:0.35}"/>`).join("")}</svg><span class="badge">0:03</span></div><b>Morning pad.wav</b><small>88 BPM · D:min</small></div>
+          <div class="tile"><div class="thumb"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span class="badge">FLP</span></div><b>North mix.flp</b><small>project · 92 BPM</small></div>
+          <div class="tile"><div class="thumb"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="m12 2 10 6-10 6L2 8l10-6Z"/><path d="m2 14 10 6 10-6"/></svg><span class="badge">PNG</span></div><b>Alloy.png</b><small>design · 1 KB</small></div>
+        </div>
+        <div class="composer">
+          <span>Search by name, BPM, key, or description…</span>
+          <span class="send-dot">${ICONS.up}</span>
+        </div>
+      </div>
+      <div class="drawer">
+        <div class="drawer-tab">›</div>
+        <b style="font-size:13.5px;">Inspector</b>
+        <div class="thumb" style="height:92px;"><span class="badge">PNG</span></div>
+        <div><b style="display:block;">Orbit_001.png</b><small style="color:var(--dim);">design · 1 KB</small></div>
+        <div style="border-top:1px solid var(--line);padding-top:8px;">
+          <div class="kv"><span>Location</span><b>Studio SSD</b></div>
+          <div class="kv"><span>Path</span><b>North/3D/Orbit_001.png</b></div>
+          <div class="kv"><span>Links</span><b style="color:var(--accent);">2 recorded →</b></div>
+        </div>
+      </div>
+    </div>`;
+  }
+  if (panel === "links") {
+    return `<div class="stage">
+      <div class="canvas">
+        ${tabsHtml(["Graph map","Edge list","Review queue","Unresolved"], state.sub.links)}
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+          <span style="font-size:12px;color:var(--dim);">━ Recorded &nbsp;&nbsp; ┄ Inferred &nbsp;&nbsp; ··· Manual · 2 hops</span>
+          <span style="font-size:12px;color:var(--faint);">Dedicated Links Panel</span>
+        </div>
+        <div class="graph-box">
+          <svg width="100%" height="100%" viewBox="0 0 800 310" preserveAspectRatio="none">
+            <line x1="170" y1="80" x2="400" y2="155" stroke="#6f7077" stroke-width="1.3"/>
+            <line x1="170" y1="230" x2="400" y2="155" stroke="#6f7077" stroke-width="1.3"/>
+            <line x1="400" y1="155" x2="635" y2="85" stroke="#8cb9ff" stroke-width="1.5"/>
+            <line x1="400" y1="155" x2="635" y2="230" stroke="#6f7077" stroke-dasharray="6 5" stroke-width="1.3"/>
+          </svg>
+          <div class="g-node" style="left:21%;top:26%;"><b>North edit.prproj</b><small>project · recorded</small></div>
+          <div class="g-node" style="left:21%;top:74%;"><b>North · Final.mp4</b><small>video · recorded</small></div>
+          <div class="g-node focus" style="left:50%;top:50%;"><b>Orbit_001.png</b><small>design · center node</small></div>
+          <div class="g-node" style="left:79%;top:27%;"><b>Orbit.gltf</b><small>3d · exported_from</small></div>
+          <div class="g-node" style="left:79%;top:74%;"><b>Alloy.png</b><small>texture · inferred</small></div>
+        </div>
+        <div class="card card-row">
+          <div><b>North edit.prproj → Orbit_001.png</b><div style="font-size:11.5px;color:var(--dim);">references · recorded</div></div>
+          <div style="display:flex;gap:6px;"><span class="subtab on">Pin</span><span class="subtab">Dismiss</span></div>
+        </div>
+      </div>
+    </div>`;
+  }
+  if (panel === "storage") {
+    return `<div class="stage">
+      <div class="canvas" style="max-width:780px;margin:0 auto;">
+        ${tabsHtml(["Overview","Drives & Locations","Pipeline Stages","Needs Attention"], state.sub.storage)}
+        <div class="hero">
+          <div class="mb-box">
+            <svg width="56" height="56" viewBox="0 0 120 120" overflow="visible">
+              <defs><filter id="mgoo" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur in="SourceGraphic" stdDeviation="2.5" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 26 -11.5" result="g"/><feComposite in="SourceGraphic" in2="g" operator="atop"/></filter></defs>
+              <g class="mb-cluster" filter="url(#mgoo)">
+                <g class="l1"><circle class="mb-node ni" cx="60" cy="42" r="6"/><circle class="mb-node no" cx="60" cy="18" r="8.6"/><circle class="mb-node wl" cx="43.5" cy="29.5" r="6.1"/><circle class="mb-node wr" cx="76.5" cy="29.5" r="6.1"/></g>
+                <g class="l2" transform="rotate(120 60 60)"><circle class="mb-node ni" cx="60" cy="42" r="6"/><circle class="mb-node no" cx="60" cy="18" r="8.6"/><circle class="mb-node wl" cx="43.5" cy="29.5" r="6.1"/><circle class="mb-node wr" cx="76.5" cy="29.5" r="6.1"/></g>
+                <g class="l3" transform="rotate(240 60 60)"><circle class="mb-node ni" cx="60" cy="42" r="6"/><circle class="mb-node no" cx="60" cy="18" r="8.6"/><circle class="mb-node wl" cx="43.5" cy="29.5" r="6.1"/><circle class="mb-node wr" cx="76.5" cy="29.5" r="6.1"/></g>
+              </g>
+            </svg>
+          </div>
+          <div style="flex:1;">
+            <div class="card-row"><b>Storage &amp; Live Indexing</b><span style="font-family:var(--mono);font-size:12px;color:var(--dim);">100% · 19 / 19 files</span></div>
+            <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+            <span style="font-size:12px;color:var(--dim);">Dedicated Storage Panel — volumes, indexing pipeline, and footprint</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-row"><b>Storage Breakdown</b><span style="font-size:12px;color:var(--dim);">2 volumes · 6.0 MB indexed</span></div>
+          <div class="meter">
+            <span style="width:48%;background:#8cb9ff;"></span>
+            <span style="width:22%;background:#9b8cf0;"></span>
+            <span style="width:18%;background:#3fbf8f;"></span>
+            <span style="width:12%;background:#e0a43a;"></span>
+          </div>
+          <div class="legend">
+            <span><i style="background:#8cb9ff;"></i>Audio (48%)</span>
+            <span><i style="background:#9b8cf0;"></i>3D &amp; glTF (22%)</span>
+            <span><i style="background:#3fbf8f;"></i>Design (18%)</span>
+            <span><i style="background:#e0a43a;"></i>Projects (12%)</span>
+          </div>
+        </div>
+        <div class="card card-row">
+          <div><b>Studio SSD</b><div style="font-size:11.5px;color:var(--dim);">/tmp/motif-live/roots/studio_ssd · 17 files</div></div>
+          <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);"><span class="switch"></span>Online</div>
+        </div>
+        <div class="card card-row">
+          <div><b>Archive</b><div style="font-size:11.5px;color:var(--dim);">/tmp/motif-live/roots/archive_usb · 2 files</div></div>
+          <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim);"><span class="switch"></span>Online</div>
+        </div>
+      </div>
+    </div>`;
+  }
+  return `<div class="stage">
+    <div class="canvas" style="max-width:740px;margin:0 auto;">
+      ${tabsHtml(["General","Appearance","Extensions & Readers","Host Connections","Shortcuts"], state.sub.settings)}
+      <div class="grp" style="margin-left:2px;">FILE READERS &amp; EXTENSIONS</div>
+      <div class="card card-row">
+        <div><b>FL Studio Project Reader (.flp)</b><div style="font-size:11.5px;color:var(--dim);">v0.4.1 · Extracts BPM, channel samples &amp; backlinks</div></div>
+        <span class="switch"></span>
+      </div>
+      <div class="card card-row">
+        <div><b>glTF / GLB Scene Reader</b><div style="font-size:11.5px;color:var(--dim);">v0.3.0 · Meshes, materials, PBR textures &amp; buffers</div></div>
+        <span class="switch"></span>
+      </div>
+      <div class="card card-row">
+        <div><b>Local Audio DSP &amp; Similarity</b><div style="font-size:11.5px;color:var(--dim);">v1.0.0 · 90-dim spectral/envelope timbre vectors (AVX2)</div></div>
+        <span class="switch"></span>
+      </div>
+      <div class="grp" style="margin-left:2px;">HOST CONNECTIONS</div>
+      <div class="card card-row">
+        <div><b>MCP Agent Bridge (stdio)</b><div style="font-size:11.5px;color:var(--dim);">Read-only scoped grants for Fridae &amp; external tools</div></div>
+        <span class="switch"></span>
+      </div>
+      <div class="card card-row">
+        <div><b>Blender Asset Receipt Sync</b><div style="font-size:11.5px;color:var(--dim);">Automatically links rendered outputs back to .blend/.gltf</div></div>
+        <span class="switch off"></span>
+      </div>
+    </div>
+  </div>`;
+}
+
+function slideHighlight(container, hi, selector) {
+  if (!container || !hi) return;
+  const active = container.querySelector(selector);
+  if (!active) return;
+  hi.style.width = active.offsetWidth + "px";
+  hi.style.transform = `translateX(${active.offsetLeft}px)`;
+}
+
+function render() {
+  document.getElementById("conceptNote").innerHTML = NOTES[state.concept] +
+    `<span class="panel-hint">Active panel: <kbd>${PANELS.find(p=>p.id===state.panel).label}</kbd></span>`;
+
+  const win = document.getElementById("win");
+  const isCompactB = state.concept === "B" && state.panel !== "library";
+  win.classList.toggle("compact-rail", isCompactB);
+
+  let sideHtml = "";
+  if (isCompactB) {
+    sideHtml = `<aside class="side"><div class="rail-col">
+      <div class="rail-logo">${LOGO}</div>
+      ${PANELS.map(p => `<button class="rail-btn ${state.panel===p.id?"on":""}" data-panel="${p.id}" title="${p.label}">${ICONS[p.id]}</button>`).join("")}
+    </div></aside>`;
+  } else {
+    sideHtml = `<aside class="side">
+      ${sideHead()}
+      ${sidebarBody(state.panel)}
+      ${state.concept !== "C" ? footDock() : ""}
+    </aside>`;
+  }
+
+  const topSwitcher = state.concept === "C" ? `
+    <div class="top-pill" id="topPill">
+      <span class="top-pill-hi" id="topPillHi"></span>
+      ${PANELS.map(p => `<button class="top-pill-btn ${state.panel===p.id?"on":""}" data-panel="${p.id}">${ICONS[p.id]}<span>${p.label}</span></button>`).join("")}
+    </div>` : "";
+
+  const label = PANELS.find(p => p.id === state.panel).label;
+  win.innerHTML = sideHtml + `
+    <section class="main">
+      <header class="topbar">
+        <strong>${label}</strong>
+        <span class="spacer"></span>
+        ${topSwitcher}
+        <span class="spacer"></span>
+        <span style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim);padding:3px 9px;border-radius:999px;border:1px solid var(--line-strong);background:var(--panel);">
+          <span style="width:6px;height:6px;border-radius:50%;background:var(--accent);"></span>Live sync
+        </span>
+      </header>
+      ${mainContent(state.panel, isCompactB)}
+    </section>`;
+
+  // Wire panel & sub-item buttons
+  win.querySelectorAll("[data-panel]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.panel = btn.dataset.panel;
+      render();
+    });
+  });
+  win.querySelectorAll("[data-sub]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.sub[state.panel] = btn.dataset.sub;
+      render();
+    });
+  });
+
+  requestAnimationFrame(() => {
+    slideHighlight(document.getElementById("conceptBar"), document.getElementById("conceptHi"), ".concept-btn.on");
+    slideHighlight(document.getElementById("footSeg"), document.getElementById("footHi"), ".foot-btn.on");
+    slideHighlight(document.getElementById("topPill"), document.getElementById("topPillHi"), ".top-pill-btn.on");
+  });
+}
+
+document.querySelectorAll("#conceptBar .concept-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#conceptBar .concept-btn").forEach(b => b.classList.remove("on"));
+    btn.classList.add("on");
+    state.concept = btn.dataset.c;
+    render();
+  });
+});
+window.addEventListener("resize", () => {
+  slideHighlight(document.getElementById("conceptBar"), document.getElementById("conceptHi"), ".concept-btn.on");
+  slideHighlight(document.getElementById("footSeg"), document.getElementById("footHi"), ".foot-btn.on");
+  slideHighlight(document.getElementById("topPill"), document.getElementById("topPillHi"), ".top-pill-btn.on");
+});
+render();
+</script>
+</body>
+</html>

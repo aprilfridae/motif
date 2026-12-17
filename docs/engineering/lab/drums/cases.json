@@ -1,0 +1,130 @@
+[
+ [
+  "kick drum",
+  "DM/LM-2/samples/kick.wav"
+ ],
+ [
+  "kick drum",
+  "DM/TR-505/samples/tr505-kick.wav"
+ ],
+ [
+  "kick drum",
+  "DM/TR-808/samples/01.BD.808.wav"
+ ],
+ [
+  "kick drum",
+  "DM/TR-909/Detroit/samples/kick.wav"
+ ],
+ [
+  "snare drum",
+  "DM/LM-2/samples/snare-m.wav"
+ ],
+ [
+  "snare drum",
+  "DM/TR-505/samples/tr505-snare.wav"
+ ],
+ [
+  "snare drum",
+  "DM/TR-808/samples/01.SD5.808.wav"
+ ],
+ [
+  "snare drum",
+  "DM/TR-909/Detroit/samples/snare.wav"
+ ],
+ [
+  "hand clap",
+  "DM/LM-2/samples/clap.wav"
+ ],
+ [
+  "hand clap",
+  "DM/TR-505/samples/tr505-clap.wav"
+ ],
+ [
+  "hand clap",
+  "DM/TR-808/samples/01.CP.808.wav"
+ ],
+ [
+  "hand clap",
+  "DM/TR-909/Detroit/samples/clap-1.wav"
+ ],
+ [
+  "closed hi-hat",
+  "DM/LM-2/samples/hihat-closed.wav"
+ ],
+ [
+  "closed hi-hat",
+  "DM/TR-505/samples/tr505-hihat-closed.wav"
+ ],
+ [
+  "closed hi-hat",
+  "DM/TR-808/samples/01.CH.808.wav"
+ ],
+ [
+  "closed hi-hat",
+  "DM/TR-909/Detroit/samples/hihat-closed.wav"
+ ],
+ [
+  "open hi-hat",
+  "DM/LM-2/samples/hihat-open.wav"
+ ],
+ [
+  "open hi-hat",
+  "DM/TR-505/samples/tr505-hihat-open.wav"
+ ],
+ [
+  "open hi-hat",
+  "DM/TR-808/samples/01.OH.808.wav"
+ ],
+ [
+  "open hi-hat",
+  "DM/TR-909/Detroit/samples/hihat-open-1.wav"
+ ],
+ [
+  "low tom",
+  "DM/LM-2/samples/tom-l.wav"
+ ],
+ [
+  "low tom",
+  "DM/TR-505/samples/tr505-tom-l.wav"
+ ],
+ [
+  "low tom",
+  "DM/TR-808/samples/01.LT.808.wav"
+ ],
+ [
+  "low tom",
+  "DM/TR-909/Detroit/samples/tom-l.wav"
+ ],
+ [
+  "high tom",
+  "DM/LM-2/samples/tom-h.wav"
+ ],
+ [
+  "high tom",
+  "DM/TR-505/samples/tr505-tom-h.wav"
+ ],
+ [
+  "high tom",
+  "DM/TR-808/samples/01.HT.808.wav"
+ ],
+ [
+  "high tom",
+  "DM/TR-909/Detroit/samples/tom-h.wav"
+ ],
+ [
+  "crash cymbal",
+  "DM/LM-2/samples/crash.wav"
+ ],
+ [
+  "crash cymbal",
+  "DM/TR-505/samples/tr505-crash.wav"
+ ],
+ [
+  "crash cymbal",
+  "DM/TR-808/samples/01.CY.808.wav"
+ ],
+ [
+  "crash cymbal",
+  "DM/TR-909/Detroit/samples/cymbal.wav"
+ ]
+]

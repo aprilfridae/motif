@@ -1,0 +1,69 @@
+package motif:reader@1.0.0;
+
+/// Only the open input is accessible. Reads must fit entirely within the file.
+interface host-io {
+    enum read-error { out-of-bounds, limit, unavailable }
+    read-at: func(offset: u64, length: u32) -> result<list<u8>, read-error>;
+    file-length: func() -> u64;
+}
+
+interface types {
+    enum probe-result { unsupported, possible, recognized }
+
+    /// IDs are unique across the batch. Anchors are source coordinates.
+    record fact {
+        id: string,
+        anchor: string,
+        key: string,
+        value: string,
+        confidence: f64,
+    }
+
+    /// Preserve the literal locator. Resolution belongs to the broker.
+    record reference {
+        id: string,
+        anchor: string,
+        role: string,
+        raw: string,
+    }
+
+    record segment-draft {
+        id: string,
+        anchor: string,
+        label: string,
+        start: f64,
+        end: f64,
+        unit: string,
+    }
+
+    record preview-request {
+        id: string,
+        anchor: string,
+        media-type: string,
+        offset: u64,
+        length: u32,
+    }
+
+    enum completion-status { complete, partial, quarantined }
+
+    record extraction-batch {
+        facts: list<fact>,
+        references: list<reference>,
+        segments: list<segment-draft>,
+        previews: list<preview-request>,
+        status: completion-status,
+    }
+
+    record reader-settings {
+        max-read-bytes: u64,
+        max-output-bytes: u64,
+        max-records: u32,
+    }
+}
+
+world reader {
+    import host-io;
+    use types.{probe-result, reader-settings, extraction-batch};
+    export probe: func(prefix: list<u8>, total-len: u64) -> probe-result;
+    export extract: func(settings: reader-settings) -> extraction-batch;
+}

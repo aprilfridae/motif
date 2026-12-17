@@ -1,0 +1,11 @@
+{
+  "identifier": "default",
+  "description": "Main Motif workspace",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:default",
+    "opener:allow-open-path",
+    "opener:allow-reveal-item-in-dir"
+  ]
+}

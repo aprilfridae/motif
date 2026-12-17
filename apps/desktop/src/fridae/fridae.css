@@ -1,0 +1,983 @@
+/* ============================================================================
+   Fridae Design System, Liquid-Glass Materials, Motion & Motif Metaball Loader
+   Ported 1:1 from Fridae's ui/index.html, ui/src/base.css, ui/src/ui/slide.css,
+   ui/src/sidebar/sidebar.css, ui/src/palette/palette.css, and settings.css.
+   ============================================================================ */
+
+:root {
+  color-scheme: dark;
+  --bg: #0b0b0c;
+  --panel: #111112;
+  --raised: #18181a;
+  --card: #111112;
+  --text: #ececed;
+  --dim: #a0a0a4;
+  --faint: #8b8b90;
+  --quiet: color-mix(in srgb, var(--faint) 70%, var(--bg));
+  --hover: color-mix(in srgb, var(--text) 5%, transparent);
+  --press: color-mix(in srgb, var(--text) 9%, transparent);
+  --ctl-hover: color-mix(in srgb, var(--text) 8%, transparent);
+  --muted-bg: color-mix(in srgb, var(--text) 3%, transparent);
+  --line: color-mix(in srgb, var(--text) 8%, transparent);
+  --line-strong: color-mix(in srgb, var(--text) 15%, transparent);
+  --outline: color-mix(in srgb, var(--text) 34%, transparent);
+  --fold-line: color-mix(in srgb, var(--text) 18%, transparent);
+  --ink: var(--bg);
+  --main: #ececed;
+  --main-ink: #0b0b0c;
+  --main-hover: color-mix(in srgb, var(--main) 88%, var(--bg));
+  --accent: #8cb9ff;
+  --focus: color-mix(in srgb, var(--accent) 70%, transparent);
+  --side-bg: #0f0f10;
+  --side-ink: var(--text);
+  --side-dim: var(--dim);
+  --side-line: var(--line);
+  --side-hover: var(--hover);
+  --side-on: var(--press);
+  --warn: #e5a23c;
+  --bad: #e5484d;
+  --bad-ink: #ff6467;
+  --glass-blur: 14px;
+  --glass-opacity: 76%;
+  --glass-saturation: 1.45;
+  --glass-opacity-sheet: 84%;
+  --glass-opacity-bar: 86%;
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  --lg-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.045) 0%, transparent 45%);
+  --shadow-pop: 0 20px 60px rgba(0, 0, 0, 0.6);
+  --shadow-dialog: 0 24px 72px -20px rgb(0 0 0 / 0.9);
+  --r-s: 8px;
+  --r-m: 12px;
+  --r-l: 16px;
+  --h-s: 28px;
+  --h-m: 32px;
+  --h-l: 40px;
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-panel: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 120ms;
+  --t-mid: 160ms;
+  --t-slow: 220ms;
+  --sans: "Inter Variable", Inter, "Segoe UI Variable Text", system-ui, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+
+  /* Compatibility aliases for existing Motif rules */
+  --m: var(--dim);
+  --b: var(--line);
+  --a: var(--accent);
+}
+
+/* ---------- Fridae motion keyframes ---------- */
+@keyframes rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes scr-rise {
+  from { opacity: 0; transform: translate3d(0, 10px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes scr-row {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes pal-fade {
+  from { opacity: 0; }
+}
+@keyframes pal-drop {
+  from { opacity: 0; transform: translateY(-10px) scale(0.985); }
+}
+@keyframes wg-fresh {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes grow-x {
+  from { transform: scaleX(0); }
+}
+@keyframes fr-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.42; transform: scale(0.76); }
+}
+@keyframes sb-view-in {
+  from { opacity: 0; transform: translateY(-2px) scale(0.99); }
+  to { opacity: 1; transform: none; }
+}
+
+.fr-enter {
+  animation: scr-rise 340ms var(--ease-panel) backwards;
+}
+.fr-arrive {
+  animation: arrive var(--t-slow) var(--ease) backwards;
+}
+
+/* ---------- Custom scrollbars (Fridae) ---------- */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; margin-block: var(--r-l); }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+  background-clip: content-box;
+}
+
+/* ---------- Fridae liquid-glass gliding row highlight (.slide-hi) ---------- */
+.slide-hi {
+  position: absolute;
+  z-index: 0;
+  left: 0;
+  top: 0;
+  height: 0;
+  opacity: 0;
+  border-radius: var(--r-s);
+  pointer-events: none;
+  will-change: transform, height;
+  --hl-fill: color-mix(in srgb, var(--text) 9%, transparent);
+  --hl-rim: color-mix(in srgb, var(--text) 11%, transparent);
+  --hl-glow: color-mix(in srgb, var(--text) 12%, transparent);
+  --hl-lift: 0 1px 2px rgb(0 0 0 / 0.28), 0 6px 16px -10px rgb(0 0 0 / 0.7);
+  background: var(--lg-sheen), var(--hl-fill);
+  box-shadow: inset 0 0 0 1px var(--hl-rim), var(--hl-lift);
+}
+.slide-hi::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: 0 0 14px 0 var(--hl-glow);
+  opacity: var(--spd, 0);
+}
+.slide-hi.side-hi {
+  border-radius: 10px;
+}
+
+/* ---------- Fridae SlideTabs / Segmented (.wg-tabs / .wg-tab-hi) ---------- */
+.wg-tabs {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--r-s);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--line) 32%, var(--panel));
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+}
+.wg-tabs::-webkit-scrollbar { display: none; }
+.wg-tab {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: calc(var(--r-s) * 0.75);
+  font-size: 13px;
+  color: var(--dim);
+  white-space: nowrap;
+  background: transparent !important;
+  transition: color var(--t-mid) ease, transform var(--t-fast) var(--ease);
+}
+.wg-tab:hover { color: var(--text) !important; background: transparent !important; }
+.wg-tab:active { transform: scale(0.97); }
+.wg-tab.on { color: var(--text) !important; font-weight: 500; background: transparent !important; }
+.wg-tab-name { display: inline-grid; min-width: 0; }
+.wg-tab-name > span,
+.wg-tab-name::after { grid-area: 1 / 1; }
+.wg-tab-name::after { content: attr(data-t); font-weight: 500; visibility: hidden; height: 0; }
+.wg-tab-hi {
+  position: absolute;
+  z-index: 0;
+  will-change: transform, width;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  width: 0;
+  border-radius: calc(var(--r-s) * 0.75);
+  background: var(--lg-sheen), color-mix(in srgb, var(--text) 11%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent), 0 1px 2px rgb(0 0 0 / 0.2);
+  transition:
+    transform var(--t-slow) cubic-bezier(0.2, 0.8, 0.2, 1),
+    width var(--t-slow) cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.wg-tabs.compact { padding: 2px; gap: 2px; }
+.wg-tabs.compact .wg-tab { height: 26px; padding: 0 10px; font-size: 12.5px; }
+.wg-tabs.compact .wg-tab-hi { top: 2px; bottom: 2px; }
+.wg-tabs.dock-tabs {
+  display: flex;
+  width: 100%;
+  border-radius: 999px;
+  padding: 3px;
+}
+.wg-tabs.dock-tabs .wg-tab {
+  flex: 1 1 0;
+  height: 30px;
+  padding: 0;
+  border-radius: 999px;
+}
+.wg-tabs.dock-tabs .wg-tab-hi {
+  border-radius: 999px;
+}
+.wg-tab-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--faint);
+}
+
+/* ---------- Fridae Grow accordion (.wg-grow) ---------- */
+.wg-grow {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--t-slow) cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.wg-grow.open { grid-template-rows: 1fr; }
+.wg-grow-in { min-height: 0; overflow: hidden; }
+.wg-grow:not(.open) .wg-grow-in {
+  visibility: hidden;
+  transition: visibility 0s var(--t-slow);
+}
+
+/* ---------- Fridae SideDrawer (.board / curved frosted glass pull tab) ---------- */
+.board {
+  --bd-w: 304px;
+  position: relative;
+  z-index: 5;
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  background: none;
+}
+.board.narrow {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 24;
+}
+.bd-glass,
+.bd-edge,
+.bd-clip,
+.bd-panel {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+}
+.bd-glass {
+  z-index: 0;
+  pointer-events: none;
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--panel) var(--glass-opacity-sheet), transparent);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+}
+.bd-edge {
+  z-index: 2;
+  overflow: visible;
+  pointer-events: none;
+}
+.bd-edge path {
+  fill: none;
+  stroke: var(--fold-line);
+  stroke-width: 1;
+}
+.bd-clip {
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.bd-panel {
+  width: var(--bd-w);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.bd-rail {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent !important;
+  color: var(--dim);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  transition: color var(--t-fast) ease;
+}
+.bd-rail:hover,
+.bd-rail:active {
+  background: transparent !important;
+  color: var(--text) !important;
+}
+.bd-rail svg {
+  transition: transform 200ms var(--ease);
+}
+.bd-unread {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font: 600 10px/1 var(--mono);
+  background: var(--text);
+  color: var(--ink);
+  transition: opacity 160ms ease;
+}
+
+/* ---------- Fridae Controls: Play/Pause morph, Starry Send, Switch, Icon, Pill ---------- */
+.run-play {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 1px solid var(--line);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms var(--ease);
+}
+.run-play:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 13%, transparent) !important;
+  border-color: var(--line-strong);
+}
+.run-play:active:not(:disabled) { transform: scale(0.92); }
+.run-play:disabled { opacity: 0.4; cursor: not-allowed; }
+.run-play.lg {
+  width: 38px;
+  height: 38px;
+  background: var(--main);
+  color: var(--main-ink);
+  border-color: transparent;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+}
+.run-play.lg:hover:not(:disabled) {
+  background: var(--main-hover) !important;
+  color: var(--main-ink) !important;
+}
+.rp-ico {
+  position: relative;
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+.rp-ico i {
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  transition:
+    clip-path 260ms var(--ease),
+    -webkit-clip-path 260ms var(--ease);
+}
+.rp-ico i:first-child {
+  -webkit-clip-path: polygon(20% 6%, 56% 28%, 56% 72%, 20% 94%);
+  clip-path: polygon(20% 6%, 56% 28%, 56% 72%, 20% 94%);
+}
+.rp-ico i:last-child {
+  -webkit-clip-path: polygon(55.5% 27.7%, 92% 50%, 92% 50%, 55.5% 72.3%);
+  clip-path: polygon(55.5% 27.7%, 92% 50%, 92% 50%, 55.5% 72.3%);
+}
+.run-play.going .rp-ico i:first-child {
+  -webkit-clip-path: polygon(16% 8%, 40% 8%, 40% 92%, 16% 92%);
+  clip-path: polygon(16% 8%, 40% 8%, 40% 92%, 16% 92%);
+}
+.run-play.going .rp-ico i:last-child {
+  -webkit-clip-path: polygon(60% 8%, 84% 8%, 84% 92%, 60% 92%);
+  clip-path: polygon(60% 8%, 84% 8%, 84% 92%, 60% 92%);
+}
+
+/* Fridae starry send button */
+.fr-send {
+  flex: none;
+  position: relative;
+  overflow: hidden;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--main-ink) !important;
+  background: var(--main) !important;
+  transition: transform 90ms var(--ease), background-color 150ms ease;
+}
+.fr-send > svg { position: relative; width: 16px; height: 16px; stroke-width: 2.1; }
+.fr-send .stars {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.38;
+  transition: opacity 220ms ease, transform 900ms var(--ease);
+  background:
+    radial-gradient(1.1px 1.1px at 25% 30%, currentColor 50%, transparent 51%),
+    radial-gradient(1.1px 1.1px at 72% 22%, currentColor 50%, transparent 51%),
+    radial-gradient(1.1px 1.1px at 65% 75%, currentColor 50%, transparent 51%),
+    radial-gradient(1.1px 1.1px at 30% 70%, currentColor 50%, transparent 51%);
+}
+.fr-send:hover:not(:disabled) { background: var(--main-hover) !important; }
+.fr-send:hover:not(:disabled) .stars { opacity: 0.92; transform: rotate(65deg); }
+.fr-send:active:not(:disabled) { transform: translateY(1px) scale(0.93); }
+
+/* Fridae switch */
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--dim);
+  padding: 4px 8px;
+  border-radius: var(--r-s);
+  background: transparent !important;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+.switch:hover:not(:disabled) {
+  color: var(--text) !important;
+  background: var(--hover) !important;
+}
+.switch .sw-track {
+  flex: none;
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  position: relative;
+  transition: background-color 200ms ease;
+}
+.switch .knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dim);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transition:
+    transform var(--t-mid) var(--ease),
+    scale var(--t-fast) var(--ease),
+    background-color var(--t-mid) ease;
+}
+.switch[aria-checked="true"] .sw-track { background: var(--accent); }
+.switch[aria-checked="true"] .knob { transform: translateX(12px); background: var(--bg); }
+.switch:active:not(:disabled) .knob { scale: 0.86; }
+
+/* Fridae icon button & pill button */
+.fr-icon {
+  width: var(--h-m);
+  height: var(--h-m);
+  border-radius: var(--r-s);
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+  background: transparent;
+  transition: background-color 140ms ease, color 140ms ease, transform var(--t-fast) var(--ease);
+}
+.fr-icon:hover,
+.fr-icon[aria-expanded="true"] {
+  background: var(--hover) !important;
+  color: var(--text) !important;
+}
+.fr-icon:active {
+  background: var(--press) !important;
+  transform: scale(0.94);
+}
+
+/* Fridae frosted-glass menu & palette */
+.fr-menu {
+  position: absolute;
+  right: 16px;
+  top: 52px;
+  z-index: 40;
+  width: 224px;
+  padding: 5px;
+  border-radius: var(--r-m);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--raised) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--outline);
+  box-shadow: var(--shadow-pop);
+  transform-origin: top right;
+  animation: pal-drop 160ms var(--ease) both;
+}
+
+.pal-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: max(60px, 11vh) 16px 16px;
+  background: color-mix(in srgb, var(--bg) 56%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  animation: pal-fade 130ms ease-out both;
+}
+.pal.boxed {
+  width: min(640px, 100%);
+  max-height: min(560px, calc(100vh - 140px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--r-l);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--raised) 86%, transparent);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--outline);
+  box-shadow: var(--shadow-dialog);
+  animation: pal-drop 180ms var(--ease) both;
+}
+.pal-in {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  height: 52px;
+  border-bottom: 1px solid var(--line);
+  color: var(--dim);
+  flex: none;
+}
+.pal-in:focus-within { box-shadow: inset 0 -2px var(--focus); }
+.pal-in input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text);
+  font: 400 15px/1 var(--sans);
+}
+.pal-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+.pal-inner { position: relative; isolation: isolate; }
+.pal-row {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+  min-height: 44px;
+  border-radius: var(--r-s);
+  background: transparent !important;
+  color: var(--text);
+  text-align: left;
+  transition: color 120ms ease;
+}
+.pal-row:hover { color: #fff !important; background: transparent !important; }
+.pal-ico {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-s);
+  color: var(--ico, var(--accent));
+  background: color-mix(in srgb, var(--ico, var(--accent)) 16%, transparent);
+}
+.pal-ico.k-audio { --ico: #8cb9ff; }
+.pal-ico.k-project { --ico: #e0a43a; }
+.pal-ico.k-3d { --ico: #9b8cf0; }
+.pal-ico.k-video { --ico: #5aa9e6; }
+.pal-ico.k-design { --ico: #3fbf8f; }
+.pal-ico.k-document { --ico: #b8b8c0; }
+.pal-txt {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pal-txt b { font-weight: 500; font-size: 13.5px; line-height: 19px; }
+.pal-txt small { font-size: 12px; color: var(--dim); }
+.pal-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--dim);
+}
+.pal kbd,
+.bar kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  border: 1px solid var(--line-strong);
+  font: 500 11px/1 var(--sans);
+  color: var(--dim);
+}
+
+/* ---------- Sidebar top bar (Fridae SideHead: Back / centered Brand / Forward + twinkling sky) ---------- */
+.side-head-wrap {
+  flex: none;
+  height: 52px;
+  margin: 0 -9px;
+}
+.side-top {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 10px;
+  min-width: 0;
+}
+.side-top .brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--r-s);
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.25px;
+  white-space: nowrap;
+  color: var(--side-ink);
+  min-width: 0;
+  background: transparent;
+  transition: background-color var(--t-fast) ease;
+}
+.side-top .brand:hover {
+  background: var(--side-hover);
+}
+.side-top .brand > span {
+  display: block;
+  line-height: 1;
+  transform: translateY(-0.5px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.side-top > .sky {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 1px;
+  overflow: hidden;
+  pointer-events: none;
+  --sky-a: color-mix(in oklab, var(--accent) 46%, var(--side-bg));
+  --sky-b: var(--sky-a);
+  --sky-star: var(--side-ink);
+  background:
+    radial-gradient(70% 160% at 0% 0%, color-mix(in oklab, var(--sky-a) 60%, transparent), transparent 70%),
+    radial-gradient(60% 170% at 100% 0%, color-mix(in oklab, var(--sky-b) 60%, transparent), transparent 72%),
+    linear-gradient(100deg, color-mix(in oklab, var(--sky-a) 45%, var(--side-bg)), color-mix(in oklab, var(--sky-b) 45%, var(--side-bg)));
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 55%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0, #000 55%, transparent 100%);
+}
+@supports (color: oklch(from red l c calc(h + 1))) {
+  .side-top > .sky {
+    --sky-a: oklch(from var(--accent) calc(0.28 + c * 0.85) calc(c * 0.85) calc(h - 14));
+    --sky-b: oklch(from var(--accent) calc(0.26 + c * 0.78) calc(c * 0.88) calc(h + 12));
+  }
+}
+.sky-s {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  border-radius: 50%;
+  background: transparent;
+}
+.sky-s0 { animation: sky-tw 4.2s ease-in-out infinite; }
+.sky-s1 { animation: sky-tw 5.6s ease-in-out -2.1s infinite; }
+.sky-s2 { animation: sky-tw 3.1s ease-in-out -1.3s infinite; }
+@keyframes sky-tw { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
+.sh-btn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  color: var(--side-dim);
+}
+.sh-btn:hover:not(:disabled) {
+  color: var(--side-ink) !important;
+}
+.sh-btn:disabled {
+  opacity: 0.34;
+  pointer-events: none;
+}
+
+/* ---------- Sidebar morphing quick-search capsule (Fridae .sb-morph) ---------- */
+.sb-morph {
+  position: relative;
+  margin: 2px 2px 6px;
+  border-radius: var(--r-m);
+  border: 1px solid var(--line-strong);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--panel) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  box-shadow: 0 2px 10px -4px rgb(0 0 0 / 0.35);
+  transition: border-color 150ms ease, box-shadow 200ms var(--ease), background-color 150ms ease;
+}
+.sb-morph:hover {
+  border-color: var(--outline);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--raised) 82%, transparent);
+}
+.sb-morph-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: inherit;
+  color: var(--side-dim);
+  font-size: 13px;
+  background: transparent !important;
+  transition: color 140ms ease;
+}
+.sb-morph-btn:hover { color: var(--side-ink) !important; background: transparent !important; }
+
+/* ---------- Fridae Composer (floating frosted-glass bottom search) ---------- */
+.field.fr-composer {
+  border-radius: var(--r-l);
+  border: 1px solid var(--outline);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--panel) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  box-shadow: 0 14px 36px -10px rgb(0 0 0 / 0.65);
+  transition: border-color 160ms ease, box-shadow 220ms var(--ease);
+}
+.field.fr-composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--outline));
+  box-shadow: 0 16px 40px -10px rgb(0 0 0 / 0.78), 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.field.fr-composer .tap {
+  height: var(--h-s);
+  padding: 0 9px;
+  border-radius: var(--r-s);
+  color: var(--dim);
+  background: transparent;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease);
+}
+.field.fr-composer .tap:hover {
+  background: var(--ctl-hover) !important;
+  color: var(--text) !important;
+}
+.field.fr-composer .tap:active { transform: scale(0.97); }
+
+/* ---------- Motif Logo + Brand.ai Liquid Metaball Indexing/Loading Animation ---------- */
+.motif-logo {
+  display: block;
+  flex: none;
+  color: var(--text);
+}
+
+.mb-loader {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--text);
+}
+.mb-cluster {
+  transform-origin: 60px 60px;
+}
+.mb-node {
+  fill: currentColor;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* Active indexing / loading: Brand.ai-inspired tri-lobe liquid bridging & coalescing */
+.mb-active .mb-cluster {
+  animation: mb-spin 11s cubic-bezier(0.42, 0.04, 0.58, 0.96) infinite;
+}
+.mb-active .mb-lobe-1 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite 0s; }
+.mb-active .mb-lobe-2 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite -0.86s; }
+.mb-active .mb-lobe-3 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite -1.73s; }
+
+.mb-active .mb-lobe-1 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite 0s; }
+.mb-active .mb-lobe-2 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.86s; }
+.mb-active .mb-lobe-3 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.73s; }
+
+.mb-active .mb-lobe-1 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite 0s; }
+.mb-active .mb-lobe-2 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.96s; }
+.mb-active .mb-lobe-3 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.93s; }
+
+.mb-active .mb-lobe-1 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.25s; }
+.mb-active .mb-lobe-2 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.21s; }
+.mb-active .mb-lobe-3 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -2.18s; }
+
+/* Idle 100% indexed: serene subtle liquid breathing */
+.mb-idle .mb-cluster {
+  animation: mb-spin 38s linear infinite;
+}
+.mb-idle .mb-outer {
+  animation: mb-breathe-out 4.8s ease-in-out infinite;
+}
+.mb-idle .mb-inner {
+  animation: mb-breathe-in 4.8s ease-in-out infinite;
+}
+
+/* Paused: calm static mark */
+.mb-paused .mb-cluster,
+.mb-paused .mb-node {
+  animation: none !important;
+  opacity: 0.55;
+}
+
+@keyframes mb-spin {
+  0% { transform: rotate(0deg); }
+  50% { transform: rotate(180deg); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes mb-in-pulse {
+  0%, 100% { transform: translate(0px, 0px) scale(1); }
+  45% { transform: translate(0px, -6px) scale(1.12); }
+  75% { transform: translate(0px, 5px) scale(0.92); }
+}
+@keyframes mb-out-pulse {
+  0%, 100% { transform: translate(0px, 0px) scale(1); }
+  42% { transform: translate(0px, 8px) scale(1.08); }
+  78% { transform: translate(0px, -4px) scale(0.94); }
+}
+@keyframes mb-wing-l {
+  0%, 100% { transform: translate(0px, 0px) scale(1); }
+  38% { transform: translate(7px, -4px) scale(1.08); }
+  72% { transform: translate(-6px, 5px) scale(0.88); }
+}
+@keyframes mb-wing-r {
+  0%, 100% { transform: translate(0px, 0px) scale(1); }
+  38% { transform: translate(-7px, -4px) scale(1.08); }
+  72% { transform: translate(6px, 5px) scale(0.88); }
+}
+@keyframes mb-breathe-out {
+  0%, 100% { transform: translate(0px, 0px); }
+  50% { transform: translate(0px, 3px); }
+}
+@keyframes mb-breathe-in {
+  0%, 100% { transform: translate(0px, 0px); }
+  50% { transform: translate(0px, -2px); }
+}
+
+/* Indexing hero card with metaball stage */
+.idx-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 18px 20px;
+  margin-bottom: 12px;
+  border-radius: var(--r-l);
+  border: 1px solid var(--line-strong);
+  background:
+    var(--lg-sheen),
+    color-mix(in srgb, var(--panel) 92%, transparent);
+  animation: scr-rise 320ms var(--ease-panel) backwards;
+}
+.idx-stage {
+  position: relative;
+  width: 78px;
+  height: 78px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 18px;
+  background: radial-gradient(
+    circle at 50% 42%,
+    color-mix(in srgb, var(--accent) 12%, transparent),
+    color-mix(in srgb, var(--bg) 96%, transparent) 72%
+  );
+  border: 1px solid var(--line);
+}
+.idx-bar {
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  overflow: hidden;
+  margin: 8px 0 6px;
+}
+.idx-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--text) 90%, var(--accent)));
+  transform-origin: left center;
+  transition: width 360ms var(--ease);
+  animation: grow-x 520ms var(--ease) backwards;
+}
+
+/* Loading state overlay using MotifMetaballLoader */
+.loading-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 48px 24px;
+  color: var(--dim);
+  font-size: 13px;
+  animation: arrive var(--t-slow) var(--ease) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mb-cluster,
+  .mb-node,
+  .sky-s,
+  .fr-enter,
+  .fr-arrive,
+  .pal-wrap,
+  .pal.boxed,
+  .fr-menu {
+    animation: none !important;
+  }
+  .slide-hi::before { display: none; }
+  .fr-send:hover .stars { transform: none; }
+  .wg-tab-hi,
+  .wg-grow,
+  .rp-ico i,
+  .switch .knob {
+    transition-duration: 1ms !important;
+  }
+}

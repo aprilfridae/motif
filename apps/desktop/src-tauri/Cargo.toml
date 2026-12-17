@@ -1,0 +1,28 @@
+[package]
+name = "motif-desktop"
+version = "0.1.0"
+description = "Motif local-first creative media catalog, provenance tracker, and search workspace"
+authors = ["Fridae Studios"]
+edition = "2021"
+
+[lib]
+name = "motif_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+motif-service = { path = "../../../apps/service" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true

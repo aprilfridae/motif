@@ -1,0 +1,520 @@
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+
+const isTauri =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+let dynamicBase =
+  import.meta.env.VITE_API_BASE || (isTauri ? "http://127.0.0.1:47291" : "");
+
+export const base = () => dynamicBase;
+export const url = (path: string) => dynamicBase + "/api/v1/" + path;
+export const enc = encodeURIComponent;
+
+let baseResolved = false;
+async function ensureDesktopBase() {
+  if (!isTauri || baseResolved || import.meta.env.VITE_API_BASE) return;
+  baseResolved = true;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const resolved = await invoke<string>("api_base");
+    if (resolved) dynamicBase = resolved;
+  } catch {
+    // Keep default localhost:47291
+  }
+}
+
+export async function api<T>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  await ensureDesktopBase();
+  const r = await fetch(url(path), {
+    signal,
+    ...(body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      : {}),
+  });
+  if (!r.ok) throw Error("Catalog request failed (" + r.status + ")");
+  return r.json();
+}
+export type Meta = Record<string, unknown>;
+export type Item = {
+  revision_id: string;
+  location_id: string;
+  root_id: string;
+  root_label: string;
+  relpath: string;
+  display_name: string;
+  ext: string;
+  kind: string;
+  size_bytes: number;
+  mtime_ns: number;
+  online: boolean;
+  availability: string;
+  digest: string;
+  why: string[];
+  metadata: Meta;
+  audio?: {
+    sample_rate: number;
+    channels: number;
+    bit_depth: number;
+    duration_ms: number;
+    bpm?: number;
+    key?: string;
+    loudness_lufs?: number;
+    peaks_64: number[];
+    peaks_200: number[];
+  };
+  preview_url?: string;
+  link_count: number;
+  similarity?: number;
+};
+export type Edge = {
+  id: string;
+  direction: string;
+  verb: string;
+  status: string;
+  evidence: unknown;
+  anchor: unknown;
+  raw_ref?: string;
+  peer_revision_id?: string;
+  peer_location_id?: string;
+  peer_display: string;
+  peer_kind: string;
+  peer_online: boolean;
+  peer_resolved: boolean;
+};
+export type Detail = {
+  item: Item;
+  segments: { id: string; kind: string; locator: unknown; summary: string }[];
+  incoming: Edge[];
+  outgoing: Edge[];
+  path_history: Meta[];
+};
+type Root = {
+  id: string;
+  label: string;
+  mount_path: string;
+  online: boolean;
+  file_count: number;
+  last_scan_ns: number;
+  volume_token: string;
+};
+type Status = {
+  roots: Root[];
+  indexing: {
+    percent: number;
+    scanned: number;
+    total: number;
+    paused: boolean;
+    stages: Meta[];
+    attention: Meta[];
+  };
+  extensions: Meta[];
+};
+type Results = {
+  items: Item[];
+  total: number;
+  chips: { kind: string; label: string; raw: string }[];
+  next_cursor?: string | null;
+  excluded_unknown_bpm?: number;
+};
+export const panels = [
+  "Library",
+  "Audio",
+  "Video",
+  "3D",
+  "Design",
+  "Documents",
+  "Links",
+  "Extensions",
+  "Indexing",
+] as const;
+export type Panel = (typeof panels)[number];
+export type TopPanel = "library" | "links" | "storage" | "settings";
+export function topPanelOf(panel: Panel): TopPanel {
+  if (panel === "Links") return "links";
+  if (panel === "Indexing") return "storage";
+  if (panel === "Extensions") return "settings";
+  return "library";
+}
+export type LinksView = "map" | "list";
+export type StorageSection = "overview" | "attention";
+export type SettingsSection = "general" | "readers" | "about";
+export type Filters = {
+  bpm_min?: string;
+  bpm_max?: string;
+  key?: string;
+  linked?: boolean;
+  tab?: string;
+  similar?: string;
+  folder?: string;
+};
+type View = {
+  scope: string;
+  panel: Panel;
+  query: string;
+  filters: Filters;
+  selection: string;
+  sort: string;
+  grid: boolean;
+  results: Results;
+  resultKey: string;
+};
+const empty = { items: [], chips: [], total: 0 };
+export function matches(i: Item, filters: Filters) {
+  if (filters.linked && !i.link_count) return false;
+  if (
+    filters.folder &&
+    !i.relpath.replaceAll("\\", "/").startsWith(filters.folder + "/")
+  )
+    return false;
+  const t = filters.tab;
+  if (!t || t === "All audio") return true;
+  const label = [
+    i.relpath,
+    i.display_name,
+    i.metadata.category,
+    i.metadata.type,
+    i.metadata.audio_type,
+  ]
+    .join(" ")
+    .toLowerCase();
+  return (
+    t === "Loops"
+      ? /loop/
+      : t === "One-shots"
+        ? /one[-_ ]?shot/
+        : /record|take|field/
+  ).test(label);
+}
+const initial: View = {
+  panel: "Library",
+  scope: "",
+  query: "",
+  selection: "",
+  filters: {},
+  grid: true,
+  sort: "Modified",
+  results: empty,
+  resultKey: "",
+};
+type Snapshot = View & { scrollTop: number; playbackTime: number };
+export const available = (i: Item) =>
+  i.online && !["offline", "missing"].includes(i.availability);
+export const isAudio = (i: Item) => !!i.audio || i.kind === "audio";
+export const audioUrl = (i: Item) => url("preview/audio/" + enc(i.revision_id));
+export const preview = (i: Item) =>
+  i.preview_url?.startsWith("/") ? base() + i.preview_url : i.preview_url;
+export const describe = (value: unknown): string =>
+  typeof value === "object" ? JSON.stringify(value) : String(value ?? "");
+export const size = (i: Pick<Item, "size_bytes">) =>
+  i.size_bytes < 1048576
+    ? Math.ceil(i.size_bytes / 1024) + " KB"
+    : +(i.size_bytes / 1048576).toFixed(1) + " MB";
+export const clock = (s: number) =>
+  Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+const kinds: Partial<Record<Panel, string>> = {
+  Audio: "audio",
+  Video: "video",
+  "3D": "3d",
+  Design: "design",
+  Documents: "document",
+};
+
+export function useStore() {
+  const [view, set] = useState(initial),
+    [history, stack] = useState<Snapshot[]>([]),
+    [future, setFuture] = useState<Snapshot[]>([]);
+  const { panel, query, scope, filters, selection, results, resultKey } = view;
+  const [inspectorOpen, open] = useState(innerWidth >= 1120);
+  const [status, setStatus] = useState<Status>(),
+    [detail, inspect] = useState<Detail>();
+  const [message, notify] = useState(""),
+    [disconnected, disconnect] = useState(false),
+    [epoch, refresh] = useState(0);
+  const [loading, busy] = useState(false),
+    [failure, fail] = useState("");
+  const [linksView, setLinksView] = useState<LinksView>("map");
+  const [linksQuery, setLinksQuery] = useState("");
+  const [storageSection, setStorageSection] =
+    useState<StorageSection>("overview");
+  const [settingsSection, setSettingsSection] =
+    useState<SettingsSection>("readers");
+  const [catalogSummary, setCatalogSummary] = useState<Item[]>([]);
+  const list = useRef<HTMLDivElement>(null),
+    audio = useRef<HTMLAudioElement>(null);
+  const perPanelScroll = useRef<Partial<Record<Panel, number>>>({}).current;
+  const perRevPlaybackTime = useRef<Record<string, number>>({}).current;
+  const pending = useRef<number | null>(null);
+  const update = (v: Partial<View>) => set((old) => ({ ...old, ...v }));
+  const reload = () => refresh((n) => n + 1);
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = false;
+    async function poll() {
+      if (active) return;
+      active = true;
+      try {
+        const s = await api<Status>("status", undefined, controller.signal);
+        setStatus(s);
+        disconnect(false);
+      } catch {
+        if (!controller.signal.aborted) disconnect(true);
+      } finally {
+        active = false;
+      }
+    }
+    poll();
+    const id = setInterval(poll, 2500);
+    return () => {
+      clearInterval(id);
+      controller.abort();
+    };
+  }, [epoch]);
+  useEffect(() => {
+    const c = new AbortController();
+    api<Results>("search?q=&limit=100", undefined, c.signal)
+      .then((r) => {
+        if (!c.signal.aborted) setCatalogSummary(r.items ?? []);
+      })
+      .catch(() => {});
+    return () => c.abort();
+  }, [epoch]);
+  const roots = status?.roots ?? [];
+  const online = JSON.stringify(roots.map((r) => [r.id, r.online]));
+  const params = new URLSearchParams({
+    q: query,
+    kind: kinds[panel] || "",
+    root: scope,
+    bpm_min: filters.bpm_min || "",
+    bpm_max: filters.bpm_max || "",
+    key: filters.key || "",
+    limit: "100",
+    cursor: "",
+  });
+  const path = filters.similar
+    ? "audio/similar/" + enc(filters.similar) + "?limit=20"
+    : "search?" + params;
+  const key = path + "|" + online + "|" + epoch;
+  const catalog = !["Indexing", "Extensions", "Links"].includes(panel);
+  const pages = useRef<AbortController | null>(null);
+  useEffect(() => {
+    if (!catalog) return;
+    fail("");
+    if (resultKey === key) {
+      busy(false);
+      return;
+    }
+    const c = new AbortController();
+    busy(true);
+    api<Results>(path, undefined, c.signal)
+      .then((r) => {
+        if (!c.signal.aborted)
+          set((old) => ({
+            ...old,
+            results: { ...empty, ...r, total: r.total ?? r.items.length },
+            resultKey: key,
+            selection:
+              old.selection ||
+              r.items.find((i) => matches(i, old.filters))?.revision_id ||
+              "",
+          }));
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) fail(e.message);
+      })
+      .finally(() => {
+        if (!c.signal.aborted) busy(false);
+      });
+    return () => c.abort();
+  }, [key, catalog, resultKey]);
+  useEffect(
+    () => () => {
+      pages.current?.abort();
+      pages.current = null;
+    },
+    [key, panel],
+  );
+  async function more() {
+    if (!results.next_cursor || pages.current || key !== resultKey) return;
+    const c = (pages.current = new AbortController());
+    try {
+      const r = await api<Results>(
+        path + enc(results.next_cursor),
+        undefined,
+        c.signal,
+      );
+      if (!c.signal.aborted)
+        set((old) => ({
+          ...old,
+          selection:
+            old.selection ||
+            r.items.find((i) => matches(i, old.filters))?.revision_id ||
+            "",
+          results: {
+            ...results,
+            items: results.items.concat(r.items),
+            next_cursor: r.next_cursor,
+          },
+        }));
+    } catch (e) {
+      if (!c.signal.aborted) notify(String(e));
+    } finally {
+      if (pages.current === c) pages.current = null;
+    }
+  }
+  useEffect(() => {
+    inspect(undefined);
+    if (!selection) return;
+    const c = new AbortController();
+    api<Detail>("item/" + enc(selection), undefined, c.signal)
+      .then((d) => {
+        if (!c.signal.aborted) inspect(d);
+      })
+      .catch((e) => {
+        if (!c.signal.aborted) notify(e.message);
+      });
+    return () => c.abort();
+  }, [selection, online, epoch]);
+  function withStatus(i: Item) {
+    return roots.some((r) => r.id === i.root_id && !r.online)
+      ? { ...i, online: false, availability: "offline" }
+      : i;
+  }
+  const info = detail?.item.revision_id === selection ? detail : undefined;
+  const current =
+    info?.item ?? results.items.find((i) => i.revision_id === selection);
+  const item = current && withStatus(current);
+  function remember() {
+    const scrollTop = list.current?.scrollTop ?? 0;
+    perPanelScroll[panel] = scrollTop;
+    const playbackTime = audio.current?.readyState
+      ? audio.current.currentTime
+      : perRevPlaybackTime[selection] || 0;
+    if (selection) perRevPlaybackTime[selection] = playbackTime;
+    return { ...view, scrollTop, playbackTime };
+  }
+  function go(next: Panel, id = "", similar = "", root = scope) {
+    stack([...history, remember()]);
+    setFuture([]);
+    pending.current = id || similar ? 0 : (perPanelScroll[next] ?? 0);
+    update({
+      panel: next,
+      scope: root,
+      selection: id,
+      query: "",
+      filters: similar ? { similar } : {},
+      results: empty,
+      resultKey: "",
+    });
+    if (id && next !== "Links") open(true);
+  }
+  function back() {
+    const last = history.at(-1);
+    if (!last) return;
+    const currentSnap = remember();
+    const { scrollTop, playbackTime, ...previous } = last;
+    pending.current = scrollTop;
+    perRevPlaybackTime[last.selection] = playbackTime;
+    if (last.selection === selection && audio.current?.readyState) {
+      audio.current.pause();
+      audio.current.currentTime = playbackTime;
+    }
+    stack(history.slice(0, -1));
+    setFuture([currentSnap, ...future]);
+    set(previous);
+  }
+  function forward() {
+    const next = future[0];
+    if (!next) return;
+    const currentSnap = remember();
+    const { scrollTop, playbackTime, ...target } = next;
+    pending.current = scrollTop;
+    perRevPlaybackTime[next.selection] = playbackTime;
+    if (next.selection === selection && audio.current?.readyState) {
+      audio.current.pause();
+      audio.current.currentTime = playbackTime;
+    }
+    setFuture(future.slice(1));
+    stack([...history, currentSnap]);
+    set(target);
+  }
+  function search(q: string, f: Filters = filters, root = scope) {
+    remember();
+    pending.current = 0;
+    if (list.current) list.current.scrollTop = 0;
+    update({
+      query: q,
+      filters: f,
+      scope: root,
+      selection: "",
+      resultKey: "",
+      ...(!catalog ? { panel: "Library" } : {}),
+    });
+  }
+  function select(id: string) {
+    if (id !== selection) remember();
+    update({ selection: id });
+    if (innerWidth >= 1120) open(true);
+  }
+  async function post(path: string, body: unknown) {
+    try {
+      await api(path, body);
+      reload();
+      return true;
+    } catch (e) {
+      notify(String(e));
+      return false;
+    }
+  }
+  return {
+    ...view,
+    update,
+    history,
+    future,
+    back,
+    forward,
+    go,
+    search,
+    select,
+    inspectorOpen,
+    open,
+    perPanelScroll,
+    perRevPlaybackTime,
+    pending,
+    list,
+    audio,
+    item,
+    info,
+    status,
+    roots,
+    withStatus,
+    message,
+    notify,
+    disconnected,
+    loading,
+    failure,
+    more,
+    post,
+    reload,
+    epoch,
+    catalog,
+    linksView,
+    setLinksView,
+    linksQuery,
+    setLinksQuery,
+    storageSection,
+    setStorageSection,
+    settingsSection,
+    setSettingsSection,
+    catalogSummary,
+  };
+}
+export const Workspace = createContext<ReturnType<typeof useStore>>(null!);
+export const useWorkspace = () => useContext(Workspace);

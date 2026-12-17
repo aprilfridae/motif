@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/catalog",
+    "crates/reader-api",
+    "crates/watch",
+    "crates/query",
+    "crates/jobs",
+    "crates/broker",
+    "crates/lineage",
+    "crates/bench",
+    "readers/flp",
+    "readers/gltf",
+    "apps/service",
+    "apps/mcp",
+    "tools/motif-dev",
+]
+exclude = ["apps/desktop/src-tauri"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,1405 @@
+//! Scoped Motif Broker API shared across Desktop, Launcher, Hosts, and MCP.
+
+use crate::indexer::{decode_timbre_bytes, index_root_full, IndexSummary};
+use crate::{BrokerError, Result};
+use catalog::{Catalog, EdgeInput, ManualDecision, RootId};
+use query::{fuse_routes, parse_query, top_k_similar, RankedHit, RouteInput, DIMENSIONS};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use watch::{OsVolumeProbe, ScanPolicy, VolumeProbe};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grant {
+    pub id: String,
+    pub label: String,
+    pub allowed_roots: Vec<RootId>,
+    pub allow_excerpts: bool,
+    pub allow_paths: bool,
+    pub epoch: u64,
+    pub revoked: bool,
+}
+
+impl Grant {
+    pub fn full_desktop(roots: Vec<RootId>) -> Self {
+        Self {
+            id: "desktop-local".into(),
+            label: "Desktop".into(),
+            allowed_roots: roots,
+            allow_excerpts: true,
+            allow_paths: true,
+            epoch: 1,
+            revoked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchParams {
+    pub q: String,
+    pub kind: Option<String>,
+    pub root: Option<String>,
+    pub bpm_min: Option<f32>,
+    pub bpm_max: Option<f32>,
+    pub key: Option<String>,
+    pub limit: usize,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioMetaDto {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_depth: u16,
+    pub duration_ms: u64,
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+    pub loudness_lufs: Option<f64>,
+    pub peaks_64: Vec<f32>,
+    pub peaks_200: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchItemDto {
+    pub revision_id: String,
+    pub location_id: String,
+    pub root_id: String,
+    pub root_label: String,
+    pub relpath: String,
+    pub display_name: String,
+    pub ext: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i64,
+    pub online: bool,
+    pub availability: String,
+    pub digest: Option<String>,
+    pub why: Vec<String>,
+    pub metadata: Value,
+    pub audio: Option<AudioMetaDto>,
+    pub preview_url: Option<String>,
+    pub link_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchChipDto {
+    pub kind: String,
+    pub label: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub items: Vec<SearchItemDto>,
+    pub total: usize,
+    pub chips: Vec<SearchChipDto>,
+    pub next_cursor: Option<String>,
+    pub query_ms: f64,
+    pub excluded_unknown_bpm: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentDto {
+    pub id: i64,
+    pub kind: String,
+    pub locator: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeInfoDto {
+    pub id: String,
+    pub direction: String,
+    pub verb: String,
+    pub status: String,
+    pub evidence: String,
+    pub anchor: String,
+    pub raw_ref: Option<String>,
+    pub peer_revision_id: Option<String>,
+    pub peer_location_id: Option<String>,
+    pub peer_display: String,
+    pub peer_kind: String,
+    pub peer_online: bool,
+    pub peer_resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathHistoryDto {
+    pub old_relpath: String,
+    pub new_relpath: String,
+    pub observed_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemDetailResponse {
+    pub item: SearchItemDto,
+    pub segments: Vec<SegmentDto>,
+    pub incoming: Vec<EdgeInfoDto>,
+    pub outgoing: Vec<EdgeInfoDto>,
+    pub path_history: Vec<PathHistoryDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNodeDto {
+    pub id: String,
+    pub revision_id: Option<String>,
+    pub location_id: Option<String>,
+    pub label: String,
+    pub subtitle: String,
+    pub kind: String,
+    pub online: bool,
+    pub resolved: bool,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdgeDto {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub verb: String,
+    pub status: String,
+    pub evidence: String,
+    pub anchor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphResponse {
+    pub center: String,
+    pub nodes: Vec<GraphNodeDto>,
+    pub edges: Vec<GraphEdgeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimilarResponse {
+    pub source_revision_id: String,
+    pub items: Vec<SearchItemDto>,
+    pub query_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RootStatusDto {
+    pub id: String,
+    pub label: String,
+    pub mount_path: String,
+    pub volume_token: String,
+    pub online: bool,
+    pub file_count: usize,
+    pub last_scan_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageStatusDto {
+    pub name: String,
+    pub completed: usize,
+    pub remaining: usize,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttentionItemDto {
+    pub path: String,
+    pub reason: String,
+    pub root_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexingStatusDto {
+    pub percent: u8,
+    pub scanned: usize,
+    pub total: usize,
+    pub paused: bool,
+    pub stages: Vec<StageStatusDto>,
+    pub attention: Vec<AttentionItemDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionInfoDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub kind: String,
+    pub access: String,
+    pub provides: String,
+    pub enabled: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub roots: Vec<RootStatusDto>,
+    pub indexing: IndexingStatusDto,
+    pub extensions: Vec<ExtensionInfoDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkDecisionRequest {
+    pub src_rev: String,
+    pub target_id: String,
+    pub relation: String,
+    pub decision: String,
+    pub rationale: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewAudio {
+    pub file_path: PathBuf,
+    pub display_name: String,
+    pub size_bytes: u64,
+}
+
+pub struct Broker {
+    catalog: Catalog,
+    paused: AtomicBool,
+}
+
+impl Broker {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            catalog: Catalog::open(db_path)?,
+            paused: AtomicBool::new(false),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Ok(Self {
+            catalog: Catalog::open_in_memory()?,
+            paused: AtomicBool::new(false),
+        })
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn all_root_ids(&self) -> Result<Vec<RootId>> {
+        Ok(self
+            .catalog
+            .list_roots()?
+            .into_iter()
+            .map(|r| r.id)
+            .collect())
+    }
+
+    pub fn desktop_grant(&self) -> Result<Grant> {
+        Ok(Grant::full_desktop(self.all_root_ids()?))
+    }
+
+    pub fn scan_root(&self, root_id: &str) -> Result<IndexSummary> {
+        let probe = OsVolumeProbe;
+        let policy = ScanPolicy::default();
+        index_root_full(&self.catalog, root_id, &probe, &policy)
+    }
+
+    pub fn scan_root_with_probe(
+        &self,
+        root_id: &str,
+        probe: &dyn VolumeProbe,
+    ) -> Result<IndexSummary> {
+        let policy = ScanPolicy::default();
+        index_root_full(&self.catalog, root_id, probe, &policy)
+    }
+
+    pub fn set_root_online(&self, root_id: &str, online: bool) -> Result<()> {
+        self.catalog.set_root_online(root_id, online)?;
+        Ok(())
+    }
+
+    fn effective_roots(&self, grant: &Grant, requested_root: Option<&str>) -> Result<Vec<RootId>> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        if let Some(req) = requested_root {
+            if !req.is_empty() && req != "all" {
+                if grant.allowed_roots.iter().any(|r| r == req) {
+                    return Ok(vec![req.to_string()]);
+                }
+                // Never broaden scope or leak existence of unauthorized root
+                return Ok(vec![]);
+            }
+        }
+        Ok(grant.allowed_roots.clone())
+    }
+
+    pub fn status(&self, grant: &Grant) -> Result<StatusResponse> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        let allowed: HashSet<&str> = grant.allowed_roots.iter().map(|s| s.as_str()).collect();
+        let all_roots = self.catalog.list_roots()?;
+        let mut roots_out = Vec::new();
+        let mut total_files = 0usize;
+        let mut total_audio = 0usize;
+        let mut analyzed_audio = 0usize;
+        let mut attention = Vec::new();
+
+        for r in all_roots {
+            if !allowed.contains(r.id.as_str()) {
+                continue;
+            }
+            let count: usize = self.catalog.conn().query_row(
+                "SELECT count(*) FROM location WHERE root_id = ?1 AND live = 1",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let last_ns: i64 = self.catalog.conn().query_row(
+                "SELECT coalesce(max(h.observed_ns), 0)
+                 FROM live_head h JOIN location l ON l.id = h.loc
+                 WHERE l.root_id = ?1",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let audio_cnt: usize = self.catalog.conn().query_row(
+                "SELECT count(*) FROM location WHERE root_id = ?1 AND live = 1 AND ext = 'wav'",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let audio_done: usize = self.catalog.conn().query_row(
+                "SELECT count(*) FROM live_head h
+                 JOIN location l ON l.id = h.loc
+                 JOIN audio_features af ON af.digest = h.digest
+                 WHERE l.root_id = ?1 AND l.ext = 'wav'",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            total_files += count;
+            total_audio += audio_cnt;
+            analyzed_audio += audio_done;
+
+            // Unresolved reader references show up in attention!
+            let mut unresolved = self.catalog.conn().prepare(
+                "SELECT e.raw_ref FROM edge e
+                 JOIN live_head h ON h.id = e.src
+                 JOIN location l ON l.id = h.loc
+                 WHERE l.root_id = ?1 AND e.target_loc IS NULL AND e.target_rev IS NULL AND e.raw_ref IS NOT NULL",
+            )?;
+            let rows = unresolved.query_map([&r.id], |row| row.get::<_, String>(0))?;
+            for raw in rows.flatten() {
+                attention.push(AttentionItemDto {
+                    path: raw,
+                    reason: "Referenced asset missing on disk".into(),
+                    root_id: r.id.clone(),
+                });
+            }
+
+            roots_out.push(RootStatusDto {
+                id: r.id,
+                label: if r.label.is_empty() {
+                    "Root".into()
+                } else {
+                    r.label
+                },
+                mount_path: if grant.allow_paths {
+                    String::from_utf8_lossy(&r.mount_path).into_owned()
+                } else {
+                    "<redacted>".into()
+                },
+                volume_token: r.volume_token,
+                online: r.online,
+                file_count: count,
+                last_scan_ns: last_ns,
+            });
+        }
+
+        let stages = vec![
+            StageStatusDto {
+                name: "Names and metadata".into(),
+                completed: total_files,
+                remaining: 0,
+                status: "Complete".into(),
+            },
+            StageStatusDto {
+                name: "Audio peaks & timbre".into(),
+                completed: analyzed_audio,
+                remaining: total_audio.saturating_sub(analyzed_audio),
+                status: if analyzed_audio >= total_audio {
+                    "Complete".into()
+                } else {
+                    "Running".into()
+                },
+            },
+            StageStatusDto {
+                name: "Project links (FLP & glTF)".into(),
+                completed: total_files,
+                remaining: 0,
+                status: "Complete".into(),
+            },
+        ];
+
+        let extensions = vec![
+            ExtensionInfoDto {
+                id: "motif.reader.flp".into(),
+                name: "FL Studio projects".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                description: "Reads sample references, BPM, and channel names from .flp and zipped projects.".into(),
+                kind: "reader".into(),
+                access: "Selected file bytes · No network".into(),
+                provides: "References, channel names, project version".into(),
+                enabled: true,
+                status: "Installed".into(),
+            },
+            ExtensionInfoDto {
+                id: "motif.reader.gltf".into(),
+                name: "glTF scenes".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                description: "Meshes, triangle counts, bounds, materials, and external texture/buffer URIs.".into(),
+                kind: "reader".into(),
+                access: "Selected file bytes · No network".into(),
+                provides: "Geometry facts, scene hierarchy, texture links".into(),
+                enabled: true,
+                status: "Installed".into(),
+            },
+            ExtensionInfoDto {
+                id: "motif.reader.wav".into(),
+                name: "WAV audio & 90-d DSP".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                description: "Native WAV peak pyramids, loudness, and 90-value spectral/envelope similarity.".into(),
+                kind: "reader".into(),
+                access: "Selected file bytes · No network".into(),
+                provides: "Peak tiles, audio stats, timbre similarity".into(),
+                enabled: true,
+                status: "Installed".into(),
+            },
+            ExtensionInfoDto {
+                id: "motif.host.blender".into(),
+                name: "Blender".into(),
+                version: "4.5 LTS".into(),
+                description: "Record render export receipts and browse indexed 3D assets.".into(),
+                kind: "host".into(),
+                access: "Scoped local pipe · Export receipts".into(),
+                provides: "Export receipts, scene snapshots".into(),
+                enabled: true,
+                status: "Ready".into(),
+            },
+            ExtensionInfoDto {
+                id: "motif.mcp.server".into(),
+                name: "MCP server".into(),
+                version: "2026-07-28".into(),
+                description: "Read-only scoped agent access over stdio with revocation enforcement.".into(),
+                kind: "host".into(),
+                access: "Granted collections · Metadata only by default".into(),
+                provides: "motif_search, motif_inspect, motif_links, motif_status".into(),
+                enabled: true,
+                status: "Ready".into(),
+            },
+        ];
+
+        Ok(StatusResponse {
+            roots: roots_out,
+            indexing: IndexingStatusDto {
+                percent: if total_audio == 0 || analyzed_audio >= total_audio {
+                    100
+                } else {
+                    ((analyzed_audio * 100) / total_audio.max(1)).min(99) as u8
+                },
+                scanned: total_files,
+                total: total_files,
+                paused: self.is_paused(),
+                stages,
+                attention,
+            },
+            extensions,
+        })
+    }
+
+    pub fn search(&self, grant: &Grant, params: &SearchParams) -> Result<SearchResponse> {
+        let start = Instant::now();
+        let allowed = self.effective_roots(grant, params.root.as_deref())?;
+        if allowed.is_empty() {
+            return Ok(SearchResponse {
+                items: vec![],
+                total: 0,
+                chips: vec![],
+                next_cursor: None,
+                query_ms: start.elapsed().as_secs_f64() * 1000.0,
+                excluded_unknown_bpm: 0,
+            });
+        }
+
+        let parsed = parse_query(&params.q);
+        let chips: Vec<SearchChipDto> = parsed
+            .chips
+            .iter()
+            .map(|c| SearchChipDto {
+                kind: serde_json::to_string(&c.kind)
+                    .unwrap_or_default()
+                    .trim_matches('"')
+                    .to_string(),
+                label: c.label.clone(),
+                raw: c.label.clone(),
+            })
+            .collect();
+
+        let limit = if params.limit == 0 {
+            50
+        } else {
+            params.limit.min(500)
+        };
+
+        // Determine candidate revision IDs + reasons
+        let mut reasons_by_rev: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ordered_revs: Vec<String> = Vec::new();
+
+        let has_text = !parsed.exact_phrases.is_empty() || !parsed.terms.is_empty();
+        if has_text {
+            let mut routes: Vec<RouteInput> = Vec::new();
+            // Route 1: Exact path/stem/filename lookup
+            let mut exact_hits = Vec::new();
+            for q_lit in parsed
+                .exact_phrases
+                .iter()
+                .chain(parsed.terms.iter())
+                .chain(std::iter::once(&params.q))
+            {
+                let trimmed = q_lit.trim().trim_matches('"');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                for hit in self.catalog.exact_lookup(trimmed, &allowed)? {
+                    exact_hits.push(RankedHit {
+                        revision_id: hit.revision_id.clone(),
+                        segment_id: None,
+                        locator: None,
+                        score: 1.0,
+                        reason: format!("exact:{trimmed}"),
+                    });
+                    reasons_by_rev
+                        .entry(hit.revision_id)
+                        .or_default()
+                        .push(format!("exact:{trimmed}"));
+                }
+            }
+            if !exact_hits.is_empty() {
+                routes.push(RouteInput {
+                    name: "exact".into(),
+                    weight: 2.0,
+                    hits: exact_hits,
+                });
+            }
+
+            // Route 2: FTS5 segment search (names + lyrics + document paragraphs + glTF/FLP nodes)
+            let mut fts_hits = Vec::new();
+            for phrase in &parsed.exact_phrases {
+                for hit in self.catalog.fts_search(phrase, &allowed, 100)? {
+                    fts_hits.push(RankedHit {
+                        revision_id: hit.revision_id.clone(),
+                        segment_id: hit.segment_id.map(|id| id.to_string()),
+                        locator: hit.locator.map(Value::String),
+                        score: hit.score.map(|s| -s).unwrap_or(0.5),
+                        reason: format!("phrase:{phrase}"),
+                    });
+                    reasons_by_rev
+                        .entry(hit.revision_id)
+                        .or_default()
+                        .push(format!("phrase:{phrase}"));
+                }
+            }
+            for term in &parsed.terms {
+                for hit in self.catalog.fts_search(term, &allowed, 100)? {
+                    fts_hits.push(RankedHit {
+                        revision_id: hit.revision_id.clone(),
+                        segment_id: hit.segment_id.map(|id| id.to_string()),
+                        locator: hit.locator.map(Value::String),
+                        score: hit.score.map(|s| -s).unwrap_or(0.5),
+                        reason: format!("match:{term}"),
+                    });
+                    reasons_by_rev
+                        .entry(hit.revision_id)
+                        .or_default()
+                        .push(format!("match:{term}"));
+                }
+                // Substring filename fallback (for partial queries like "kick" matching "Kick_017.wav")
+                let pattern = format!("%{}%", term.to_ascii_lowercase());
+                let mut stmt = self.catalog.conn().prepare(
+                    "SELECT h.id FROM location l
+                     JOIN head h ON h.loc = l.id
+                     WHERE l.live = 1
+                       AND l.root_id IN (SELECT value FROM json_each(?1))
+                       AND lower(l.search_key) LIKE ?2
+                     ORDER BY l.relpath LIMIT 100",
+                )?;
+                let rows =
+                    stmt.query_map(params![serde_json::to_string(&allowed)?, pattern], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for rev in rows.flatten() {
+                    fts_hits.push(RankedHit {
+                        revision_id: rev.clone(),
+                        segment_id: None,
+                        locator: None,
+                        score: 0.4,
+                        reason: format!("name:{term}"),
+                    });
+                    reasons_by_rev
+                        .entry(rev)
+                        .or_default()
+                        .push(format!("name:{term}"));
+                }
+            }
+            if !fts_hits.is_empty() {
+                routes.push(RouteInput {
+                    name: "lexical".into(),
+                    weight: 1.0,
+                    hits: fts_hits,
+                });
+            }
+
+            let fused = fuse_routes(&routes, 60.0, parsed.is_literal_id, 500);
+            for f in fused {
+                ordered_revs.push(f.revision_id);
+            }
+        } else {
+            // Browse all live heads in authorized roots, most recently modified first
+            let mut stmt = self.catalog.conn().prepare(
+                "SELECT h.id FROM live_head h
+                 JOIN location l ON l.id = h.loc
+                 WHERE l.root_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY h.mtime_ns DESC, l.relpath ASC
+                 LIMIT 500",
+            )?;
+            let rows = stmt.query_map([serde_json::to_string(&allowed)?], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for rev in rows.flatten() {
+                ordered_revs.push(rev);
+            }
+        }
+
+        // Hydrate items and apply structured filters (kind, ext, negated terms, BPM, key)
+        let bpm_min = params.bpm_min.or_else(|| parsed.bpm.map(|b| b.min));
+        let bpm_max = params.bpm_max.or_else(|| parsed.bpm.map(|b| b.max));
+        let key_filter = params
+            .key
+            .clone()
+            .filter(|k| !k.is_empty())
+            .or_else(|| parsed.key.clone());
+        let kind_filter = params
+            .kind
+            .clone()
+            .filter(|k| !k.is_empty() && k != "all" && k != "library");
+
+        let mut excluded_unknown_bpm = 0usize;
+        let mut filtered: Vec<SearchItemDto> = Vec::new();
+        for rev_id in ordered_revs {
+            let Some(mut item) = self.hydrate_item(&rev_id, grant, &allowed)? else {
+                continue;
+            };
+            if let Some(reasons) = reasons_by_rev.get(&rev_id) {
+                let mut uniq: Vec<String> = Vec::new();
+                for r in reasons {
+                    if !uniq.contains(r) {
+                        uniq.push(r.clone());
+                    }
+                }
+                item.why = uniq;
+            }
+
+            // Kind filter
+            if let Some(ref kf) = kind_filter {
+                let matches_kind = item.kind == *kf
+                    || (kf == "audio" && item.ext.eq_ignore_ascii_case("flp"));
+                if !matches_kind {
+                    continue;
+                }
+            }
+            if !parsed.kinds.is_empty() && !parsed.kinds.iter().any(|k| k == &item.kind) {
+                continue;
+            }
+            if !parsed.extensions.is_empty()
+                && !parsed
+                    .extensions
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&item.ext))
+            {
+                continue;
+            }
+            // Negated terms
+            let hay = format!("{} {}", item.display_name, item.relpath).to_ascii_lowercase();
+            if parsed
+                .negated_terms
+                .iter()
+                .any(|neg| hay.contains(&neg.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            // BPM range filter (strict: skips unknowns and tracks excluded count!)
+            if bpm_min.is_some() || bpm_max.is_some() {
+                let bpm_val = item
+                    .audio
+                    .as_ref()
+                    .and_then(|a| a.bpm)
+                    .or_else(|| item.metadata.get("bpm").and_then(|v| v.as_f64()));
+                match bpm_val {
+                    None => {
+                        excluded_unknown_bpm += 1;
+                        continue;
+                    }
+                    Some(b) => {
+                        if let Some(lo) = bpm_min {
+                            if (b as f32) < lo {
+                                continue;
+                            }
+                        }
+                        if let Some(hi) = bpm_max {
+                            if (b as f32) > hi {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Musical key filter
+            if let Some(ref kf) = key_filter {
+                let k_val = item
+                    .audio
+                    .as_ref()
+                    .and_then(|a| a.key.as_deref())
+                    .or_else(|| item.metadata.get("musical_key").and_then(|v| v.as_str()));
+                let norm = |s: &str| {
+                    s.to_ascii_lowercase()
+                        .replace(" minor", ":min")
+                        .replace(" major", ":maj")
+                        .replace("dm", "d:min")
+                };
+                if k_val.map(norm) != Some(norm(kf)) {
+                    continue;
+                }
+            }
+            filtered.push(item);
+        }
+
+        // Offset cursor pagination (cursor = offset string validated against grant)
+        let offset: usize = match params.cursor.as_deref() {
+            None | Some("") => 0,
+            Some(c) => c.parse::<usize>().map_err(|_| BrokerError::InvalidCursor)?,
+        };
+        let total = filtered.len();
+        let page: Vec<SearchItemDto> = filtered.into_iter().skip(offset).take(limit).collect();
+        let next_cursor = if offset + page.len() < total {
+            Some((offset + page.len()).to_string())
+        } else {
+            None
+        };
+
+        Ok(SearchResponse {
+            items: page,
+            total,
+            chips,
+            next_cursor,
+            query_ms: start.elapsed().as_secs_f64() * 1000.0,
+            excluded_unknown_bpm,
+        })
+    }
+
+    pub fn inspect(&self, grant: &Grant, revision_id: &str) -> Result<ItemDetailResponse> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        let allowed = &grant.allowed_roots;
+        let item = self
+            .hydrate_item(revision_id, grant, allowed)?
+            .ok_or(BrokerError::Unavailable)?;
+
+        // Segments (respect allow_excerpts for content text!)
+        let mut seg_stmt = self.catalog.conn().prepare(
+            "SELECT id, kind, locator, summary FROM segment WHERE rev = ?1 ORDER BY id",
+        )?;
+        let segments: Vec<SegmentDto> = seg_stmt
+            .query_map([revision_id], |r| {
+                Ok(SegmentDto {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    locator: r.get(2)?,
+                    summary: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|s| grant.allow_excerpts || s.kind == "name" || s.kind == "node")
+            .collect();
+
+        // Incoming edges (both pointing to this location AND pointing to this exact revision)
+        let mut incoming = Vec::new();
+        let mut seen_edge_ids = HashSet::new();
+        for target in [item.location_id.as_str(), item.revision_id.as_str()] {
+            for e in self.catalog.incoming_edges(target, true, allowed)? {
+                if !seen_edge_ids.insert(e.id.clone()) {
+                    continue;
+                }
+                let peer = self.peer_summary_by_rev(&e.src, allowed)?;
+                incoming.push(EdgeInfoDto {
+                    id: e.id,
+                    direction: "incoming".into(),
+                    verb: e.verb,
+                    status: e.status,
+                    evidence: e.evidence,
+                    anchor: e.anchor,
+                    raw_ref: e.raw_ref,
+                    peer_revision_id: Some(e.src),
+                    peer_location_id: peer.as_ref().map(|p| p.1.clone()),
+                    peer_display: peer
+                        .as_ref()
+                        .map(|p| p.0.clone())
+                        .unwrap_or_else(|| "Unknown".into()),
+                    peer_kind: peer
+                        .as_ref()
+                        .map(|p| p.2.clone())
+                        .unwrap_or_else(|| "other".into()),
+                    peer_online: e.source_online,
+                    peer_resolved: peer.is_some(),
+                });
+            }
+        }
+
+        // Outgoing edges
+        let mut outgoing = Vec::new();
+        for e in self.catalog.outgoing_edges(&item.revision_id, allowed)? {
+            let (peer_rev, peer_loc, peer_display, peer_kind, peer_online, peer_resolved) =
+                if let Some(ref tr) = e.target_rev {
+                    if let Some((disp, loc, kind, online)) = self.peer_summary_by_rev(tr, allowed)? {
+                        (Some(tr.clone()), Some(loc), disp, kind, online, true)
+                    } else {
+                        continue;
+                    }
+                } else if let Some(ref tl) = e.target_loc {
+                    if let Some((disp, rev, kind, online)) = self.peer_summary_by_loc(tl, allowed)? {
+                        (rev, Some(tl.clone()), disp, kind, online, true)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    (
+                        None,
+                        None,
+                        e.raw_ref
+                            .clone()
+                            .unwrap_or_else(|| "Missing asset".into()),
+                        "missing".into(),
+                        false,
+                        false,
+                    )
+                };
+
+            outgoing.push(EdgeInfoDto {
+                id: e.id,
+                direction: "outgoing".into(),
+                verb: e.verb,
+                status: e.status,
+                evidence: e.evidence,
+                anchor: e.anchor,
+                raw_ref: e.raw_ref,
+                peer_revision_id: peer_rev,
+                peer_location_id: peer_loc,
+                peer_display,
+                peer_kind,
+                peer_online,
+                peer_resolved,
+            });
+        }
+
+        // Path history for this location
+        let mut ph_stmt = self.catalog.conn().prepare(
+            "SELECT old_relpath, new_relpath, observed_ns
+             FROM path_history WHERE loc_id = ?1 ORDER BY observed_ns DESC",
+        )?;
+        let path_history: Vec<PathHistoryDto> = ph_stmt
+            .query_map([&item.location_id], |r| {
+                let old_b: Vec<u8> = r.get(0)?;
+                let new_b: Vec<u8> = r.get(1)?;
+                Ok(PathHistoryDto {
+                    old_relpath: String::from_utf8_lossy(&old_b).into_owned(),
+                    new_relpath: String::from_utf8_lossy(&new_b).into_owned(),
+                    observed_ns: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(ItemDetailResponse {
+            item,
+            segments,
+            incoming,
+            outgoing,
+            path_history,
+        })
+    }
+
+    pub fn links(&self, grant: &Grant, revision_id: &str, max_hops: usize) -> Result<GraphResponse> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        let hops = max_hops.clamp(1, 4);
+        let center_detail = self.inspect(grant, revision_id)?;
+        let mut nodes: HashMap<String, GraphNodeDto> = HashMap::new();
+        let mut edges: Vec<GraphEdgeDto> = Vec::new();
+        let mut seen_edges: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+        nodes.insert(
+            center_detail.item.revision_id.clone(),
+            GraphNodeDto {
+                id: center_detail.item.revision_id.clone(),
+                revision_id: Some(center_detail.item.revision_id.clone()),
+                location_id: Some(center_detail.item.location_id.clone()),
+                label: center_detail.item.display_name.clone(),
+                subtitle: format!("{} · {}", center_detail.item.kind, center_detail.item.root_label),
+                kind: center_detail.item.kind.clone(),
+                online: center_detail.item.online,
+                resolved: true,
+                depth: 0,
+            },
+        );
+        queue.push_back((center_detail.item.revision_id.clone(), 0));
+
+        while let Some((curr_rev, depth)) = queue.pop_front() {
+            if depth >= hops || nodes.len() >= 80 {
+                break;
+            }
+            let Ok(detail) = self.inspect(grant, &curr_rev) else {
+                continue;
+            };
+            for e in detail.incoming.into_iter().chain(detail.outgoing.into_iter()) {
+                if !seen_edges.insert(e.id.clone()) {
+                    continue;
+                }
+                let peer_node_id = e
+                    .peer_revision_id
+                    .clone()
+                    .or_else(|| e.peer_location_id.clone())
+                    .unwrap_or_else(|| format!("missing:{}", e.id));
+                if !nodes.contains_key(&peer_node_id) && nodes.len() < 80 {
+                    nodes.insert(
+                        peer_node_id.clone(),
+                        GraphNodeDto {
+                            id: peer_node_id.clone(),
+                            revision_id: e.peer_revision_id.clone(),
+                            location_id: e.peer_location_id.clone(),
+                            label: e.peer_display.clone(),
+                            subtitle: if e.peer_resolved {
+                                if e.peer_online {
+                                    e.evidence.clone()
+                                } else {
+                                    "Offline".into()
+                                }
+                            } else {
+                                "Missing file".into()
+                            },
+                            kind: e.peer_kind.clone(),
+                            online: e.peer_online,
+                            resolved: e.peer_resolved,
+                            depth: depth + 1,
+                        },
+                    );
+                    if let Some(ref next_rev) = e.peer_revision_id {
+                        queue.push_back((next_rev.clone(), depth + 1));
+                    }
+                }
+                let (from, to) = if e.direction == "outgoing" {
+                    (curr_rev.clone(), peer_node_id)
+                } else {
+                    (peer_node_id, curr_rev.clone())
+                };
+                edges.push(GraphEdgeDto {
+                    id: e.id,
+                    source: from,
+                    target: to,
+                    verb: e.verb,
+                    status: e.status,
+                    evidence: e.evidence,
+                    anchor: e.anchor,
+                });
+            }
+        }
+
+        let mut node_list: Vec<GraphNodeDto> = nodes.into_values().collect();
+        node_list.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.label.cmp(&b.label)));
+        Ok(GraphResponse {
+            center: center_detail.item.revision_id,
+            nodes: node_list,
+            edges,
+        })
+    }
+
+    pub fn audio_similar(
+        &self,
+        grant: &Grant,
+        revision_id: &str,
+        limit: usize,
+    ) -> Result<SimilarResponse> {
+        let start = Instant::now();
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        let allowed = &grant.allowed_roots;
+        let source = self
+            .hydrate_item(revision_id, grant, allowed)?
+            .ok_or(BrokerError::Unavailable)?;
+        let Some(ref src_digest) = source.digest else {
+            return Ok(SimilarResponse {
+                source_revision_id: revision_id.into(),
+                items: vec![],
+                query_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+        let Some(src_af) = self.catalog.get_audio_features(src_digest)? else {
+            return Ok(SimilarResponse {
+                source_revision_id: revision_id.into(),
+                items: vec![],
+                query_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+        let Some(src_vec) = src_af.timbre_vec.as_deref().and_then(decode_timbre_bytes) else {
+            return Ok(SimilarResponse {
+                source_revision_id: revision_id.into(),
+                items: vec![],
+                query_ms: start.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+
+        let mut stmt = self.catalog.conn().prepare(
+            "SELECT h.id, af.timbre_vec
+             FROM live_head h
+             JOIN location l ON l.id = h.loc
+             JOIN audio_features af ON af.digest = h.digest
+             WHERE l.root_id IN (SELECT value FROM json_each(?1))
+               AND h.id <> ?2
+               AND af.timbre_vec IS NOT NULL",
+        )?;
+        let mut owned: Vec<(String, [f32; DIMENSIONS])> = Vec::new();
+        let rows = stmt.query_map(params![serde_json::to_string(allowed)?, revision_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (rid, bytes) = row?;
+            if let Some(vec) = decode_timbre_bytes(&bytes) {
+                owned.push((rid, vec));
+            }
+        }
+        let borrowed: Vec<(&str, [f32; DIMENSIONS])> =
+            owned.iter().map(|(id, v)| (id.as_str(), *v)).collect();
+        let top = top_k_similar(&src_vec, &borrowed, limit.clamp(1, 50));
+
+        let mut items = Vec::new();
+        for (rid, score) in top {
+            if let Some(mut dto) = self.hydrate_item(&rid, grant, allowed)? {
+                dto.similarity = Some(score);
+                dto.why = vec![format!("timbre:{:.0}%", (score * 100.0).clamp(0.0, 100.0))];
+                items.push(dto);
+            }
+        }
+        Ok(SimilarResponse {
+            source_revision_id: revision_id.into(),
+            items,
+            query_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn preview_audio(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        let allowed = &grant.allowed_roots;
+        let row: Option<(Vec<u8>, Vec<u8>, bool, u64)> = self
+            .catalog
+            .conn()
+            .query_row(
+                "SELECT r.mount_path, l.relpath, r.online, rev.size_bytes
+                 FROM revision rev
+                 JOIN location l ON l.id = rev.loc
+                 JOIN root r ON r.id = l.root_id
+                 WHERE rev.id = ?1
+                   AND l.root_id IN (SELECT value FROM json_each(?2))",
+                params![revision_id, serde_json::to_string(allowed)?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let (mount_path, relpath, online, size_bytes) = row.ok_or(BrokerError::Unavailable)?;
+        if !online {
+            return Err(BrokerError::Offline);
+        }
+        let rel_str = String::from_utf8_lossy(&relpath).into_owned();
+        let full = PathBuf::from(String::from_utf8_lossy(&mount_path).into_owned()).join(&rel_str);
+        if !full.is_file() {
+            return Err(BrokerError::Offline);
+        }
+        let display_name = full
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(rel_str);
+        Ok(PreviewAudio {
+            file_path: full,
+            display_name,
+            size_bytes,
+        })
+    }
+
+    pub fn apply_link_decision(&self, grant: &Grant, req: &LinkDecisionRequest) -> Result<()> {
+        if grant.revoked {
+            return Err(BrokerError::Unavailable);
+        }
+        // Verify source revision is inside grant
+        self.hydrate_item(&req.src_rev, grant, &grant.allowed_roots)?
+            .ok_or(BrokerError::Unavailable)?;
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        self.catalog.record_manual_decision(&ManualDecision {
+            src_rev: &req.src_rev,
+            target_id: &req.target_id,
+            relation: &req.relation,
+            decision: &req.decision,
+            author: &grant.label,
+            rationale: req.rationale.as_deref().unwrap_or(""),
+            created_ns: now_ns,
+        })?;
+        if req.decision == "pinned" {
+            let _ = self.catalog.record_edge(&EdgeInput {
+                src: &req.src_rev,
+                verb: &req.relation,
+                target_loc: None,
+                target_rev: Some(&req.target_id),
+                raw_ref: None,
+                origin: "manual",
+                evidence: req.rationale.as_deref().unwrap_or("Pinned by user"),
+                anchor: "manual",
+                status: "manual",
+            });
+        } else if req.decision == "rejected" {
+            self.catalog.conn().execute(
+                "UPDATE edge SET status = 'rejected'
+                 WHERE src = ?1 AND (target_rev = ?2 OR target_loc = ?2 OR id = ?2)",
+                params![req.src_rev, req.target_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn hydrate_item(
+        &self,
+        revision_id: &str,
+        grant: &Grant,
+        allowed: &[RootId],
+    ) -> Result<Option<SearchItemDto>> {
+        let row = self
+            .catalog
+            .conn()
+            .query_row(
+                "SELECT rev.id, l.id, l.root_id, r.label, l.relpath, l.ext, l.kind,
+                        rev.size_bytes, rev.mtime_ns, r.online, l.missing,
+                        rev.digest, rev.metadata_json
+                 FROM revision rev
+                 JOIN location l ON l.id = rev.loc
+                 JOIN root r ON r.id = l.root_id
+                 WHERE rev.id = ?1
+                   AND l.root_id IN (SELECT value FROM json_each(?2))",
+                params![revision_id, serde_json::to_string(allowed)?],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, u64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, bool>(9)?,
+                        r.get::<_, bool>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            rev_id,
+            loc_id,
+            root_id,
+            root_label,
+            relpath_bytes,
+            ext,
+            kind,
+            size_bytes,
+            mtime_ns,
+            online,
+            missing,
+            digest,
+            metadata_json,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let rel_str = String::from_utf8_lossy(&relpath_bytes).into_owned();
+        let display_name = Path::new(&rel_str)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel_str.clone());
+        let metadata: Value = serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+
+        let audio = if let Some(ref dig) = digest {
+            self.catalog.get_audio_features(dig)?.map(|af| {
+                let parsed_peaks: Value =
+                    serde_json::from_str(&af.peaks_json).unwrap_or_else(|_| json!({}));
+                let peaks_64 = parsed_peaks
+                    .get("bars_64")
+                    .and_then(|v| serde_json::from_value::<Vec<f32>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let peaks_200 = parsed_peaks
+                    .get("bars_200")
+                    .and_then(|v| serde_json::from_value::<Vec<f32>>(v.clone()).ok())
+                    .unwrap_or_default();
+                AudioMetaDto {
+                    sample_rate: af.sample_rate,
+                    channels: af.channels,
+                    bit_depth: af.bit_depth,
+                    duration_ms: af.duration_ms,
+                    bpm: af.bpm.or_else(|| metadata.get("bpm").and_then(|v| v.as_f64())),
+                    key: af.musical_key.or_else(|| {
+                        metadata
+                            .get("musical_key")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    }),
+                    loudness_lufs: af.loudness_lufs,
+                    peaks_64,
+                    peaks_200,
+                }
+            })
+        } else {
+            None
+        };
+
+        // Authorized link count (never leak unauthorized neighbor counts!)
+        let incoming_cnt = self.catalog.incoming_edges(&loc_id, true, allowed)?.len()
+            + self.catalog.incoming_edges(&rev_id, true, allowed)?.len();
+        let outgoing_cnt = self.catalog.outgoing_edges(&rev_id, allowed)?.len();
+
+        let availability = if !online {
+            "offline"
+        } else if missing {
+            "missing"
+        } else {
+            "online"
+        };
+
+        let preview_url = if ext.eq_ignore_ascii_case("wav") {
+            Some(format!("/api/v1/preview/audio/{rev_id}"))
+        } else {
+            None
+        };
+
+        Ok(Some(SearchItemDto {
+            revision_id: rev_id,
+            location_id: loc_id,
+            root_id,
+            root_label,
+            relpath: if grant.allow_paths {
+                rel_str
+            } else {
+                display_name.clone()
+            },
+            display_name,
+            ext,
+            kind,
+            size_bytes,
+            mtime_ns,
+            online,
+            availability: availability.into(),
+            digest,
+            why: vec![],
+            metadata,
+            audio,
+            preview_url,
+            link_count: incoming_cnt + outgoing_cnt,
+            similarity: None,
+        }))
+    }
+
+    fn peer_summary_by_rev(
+        &self,
+        rev_id: &str,
+        allowed: &[RootId],
+    ) -> Result<Option<(String, String, String, bool)>> {
+        let row = self
+            .catalog
+            .conn()
+            .query_row(
+                "SELECT l.relpath, l.id, l.kind, r.online
+                 FROM revision rev
+                 JOIN location l ON l.id = rev.loc
+                 JOIN root r ON r.id = l.root_id
+                 WHERE rev.id = ?1
+                   AND l.root_id IN (SELECT value FROM json_each(?2))",
+                params![rev_id, serde_json::to_string(allowed)?],
+                |r| {
+                    let rp: Vec<u8> = r.get(0)?;
+                    let s = String::from_utf8_lossy(&rp).into_owned();
+                    let name = Path::new(&s)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(s);
+                    Ok((
+                        name,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn peer_summary_by_loc(
+        &self,
+        loc_id: &str,
+        allowed: &[RootId],
+    ) -> Result<Option<(String, Option<String>, String, bool)>> {
+        let row = self
+            .catalog
+            .conn()
+            .query_row(
+                "SELECT l.relpath, h.id, l.kind, r.online
+                 FROM location l
+                 JOIN root r ON r.id = l.root_id
+                 LEFT JOIN head h ON h.loc = l.id
+                 WHERE l.id = ?1
+                   AND l.root_id IN (SELECT value FROM json_each(?2))",
+                params![loc_id, serde_json::to_string(allowed)?],
+                |r| {
+                    let rp: Vec<u8> = r.get(0)?;
+                    let s = String::from_utf8_lossy(&rp).into_owned();
+                    let name = Path::new(&s)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(s);
+                    Ok((
+                        name,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+}

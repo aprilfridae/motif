@@ -1,0 +1,18 @@
+{
+  "input": "{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"textures/frost.png\"}]}",
+  "expected": {
+    "facts": [
+      {"id":"version","anchor":"/asset/version","key":"gltf.version","value":"2.0","confidence":1.0},
+      {"id":"images","anchor":"/images","key":"image.count","value":"1","confidence":1.0}
+    ],
+    "references": [
+      {"id":"image-0","anchor":"/images/0/uri","role":"texture","raw":"textures/frost.png"}
+    ],
+    "segments": [],
+    "previews": [],
+    "status": "Complete"
+  },
+  "malformed": "{bad json}",
+  "truncated": "{\"asset\":{\"version\":\"2.",
+  "checks": ["determinism", "out-of-bounds", "aggregate-limit", "malformed", "truncated"]
+}

@@ -1,10 +1,18 @@
 {
   "identifier": "default",
-  "description": "Main Motif workspace",
+  "description": "Main Motif workspace (local bundle + live-synced localhost UI)",
   "windows": ["main"],
+  "local": true,
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/**",
+      "http://localhost:*/**"
+    ]
+  },
   "permissions": [
     "core:default",
     "dialog:default",
+    "opener:allow-open-url",
     {
       "identifier": "opener:allow-open-path",
       "allow": [

@@ -1179,6 +1179,67 @@ summary {
   justify-content: center;
   gap: 8px;
 }
+
+/* ---------- Auto-Update Pill & About Sync Controls ---------- */
+.upd-pill {
+  margin: 0 10px 8px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--outline));
+  background: color-mix(in srgb, var(--accent) 18%, var(--raised));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 120ms var(--ease);
+}
+.upd-pill:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 28%, var(--raised));
+  border-color: var(--accent);
+}
+.upd-pill:active:not(:disabled) {
+  transform: scale(0.985);
+}
+.upd-pill.busy {
+  border-color: var(--line-strong);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  color: var(--muted);
+}
+.ab-ver {
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 4px;
+}
+.about-fold-body {
+  padding: 6px 6px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.about-subrow {
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  gap: 12px;
+}
+.sync-url-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--r-s);
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--bg) 70%, var(--panel));
+  color: var(--text);
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.sync-url-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
 @media (max-height: 720px) {
   .wavebox {
     padding: 10px 12px;

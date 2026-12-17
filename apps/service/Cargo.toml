@@ -1,6 +1,6 @@
 [package]
 name = "motif-service"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 
 [lib]
@@ -14,8 +14,12 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 broker = { path = "../../crates/broker" }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 watch = { path = "../../crates/watch" }

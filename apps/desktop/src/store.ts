@@ -4,7 +4,10 @@ const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 let dynamicBase =
-  import.meta.env.VITE_API_BASE || (isTauri ? "http://127.0.0.1:47291" : "");
+  import.meta.env.VITE_API_BASE ||
+  (isTauri && window.location.protocol !== "http:"
+    ? "http://127.0.0.1:47291"
+    : "");
 
 export const base = () => dynamicBase;
 export const url = (path: string) => dynamicBase + "/api/v1/" + path;
@@ -12,7 +15,14 @@ export const enc = encodeURIComponent;
 
 let baseResolved = false;
 async function ensureDesktopBase() {
-  if (!isTauri || baseResolved || import.meta.env.VITE_API_BASE) return;
+  if (
+    !isTauri ||
+    baseResolved ||
+    import.meta.env.VITE_API_BASE ||
+    window.location.protocol === "http:"
+  ) {
+    return;
+  }
   baseResolved = true;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
@@ -118,7 +128,37 @@ export type LocalSuggestion = {
   label: string;
   mount_path: string;
 };
+export type UpdateState = {
+  current?: string;
+  latest?: string | null;
+  status?: string;
+  progress?: number;
+  notes?: string;
+  error?: string;
+  auto?: boolean;
+  channel?: "stable" | "dev" | string;
+  can_install?: boolean;
+  page?: string;
+  source?: string;
+};
+export type UiSyncState = {
+  enabled?: boolean;
+  is_host?: boolean;
+  active?: boolean;
+  status?: string;
+  hash?: string;
+  source?: string;
+  server_url?: string;
+  sync_servers?: string[];
+  synced_at?: number;
+  built_at?: number;
+  downloaded?: number;
+  error?: string;
+};
 type Status = {
+  version?: string;
+  update?: UpdateState;
+  ui_sync?: UiSyncState;
   roots: Root[];
   indexing: {
     percent: number;
@@ -240,8 +280,49 @@ const kinds: Partial<Record<Panel, string>> = {
   Documents: "document",
 };
 
+const LIVE_VIEW_KEY = "motif_live_view_v1";
+const LIVE_HASH_KEY = "motif_ui_hash_v1";
+
+function restoreSavedView(): View {
+  try {
+    const raw = sessionStorage.getItem(LIVE_VIEW_KEY);
+    if (!raw) return initial;
+    sessionStorage.removeItem(LIVE_VIEW_KEY);
+    const saved = JSON.parse(raw) as Partial<View>;
+    return {
+      ...initial,
+      panel:
+        saved.panel && (panels as readonly string[]).includes(saved.panel)
+          ? saved.panel
+          : initial.panel,
+      scope: typeof saved.scope === "string" ? saved.scope : "",
+      query: typeof saved.query === "string" ? saved.query : "",
+      selection: typeof saved.selection === "string" ? saved.selection : "",
+      sort: typeof saved.sort === "string" ? saved.sort : initial.sort,
+      grid: typeof saved.grid === "boolean" ? saved.grid : initial.grid,
+    };
+  } catch {
+    return initial;
+  }
+}
+
+function hotSwapAppCss(hash: string): boolean {
+  const prev = document.querySelector<HTMLLinkElement>(
+    'link[rel="stylesheet"][href*="app.css"]',
+  );
+  if (!prev) return false;
+  const baseHref = prev.href.split("?")[0];
+  const next = document.createElement("link");
+  next.rel = "stylesheet";
+  next.href = `${baseHref}?v=${encodeURIComponent((hash || String(Date.now())).slice(0, 16))}`;
+  next.onload = () => prev.remove();
+  next.onerror = () => next.remove();
+  prev.after(next);
+  return true;
+}
+
 export function useStore() {
-  const [view, set] = useState(initial),
+  const [view, set] = useState<View>(restoreSavedView),
     [history, stack] = useState<Snapshot[]>([]),
     [future, setFuture] = useState<Snapshot[]>([]);
   const { panel, query, scope, filters, selection, results, resultKey } = view;
@@ -269,6 +350,113 @@ export function useStore() {
   const pending = useRef<number | null>(null);
   const update = (v: Partial<View>) => set((old) => ({ ...old, ...v }));
   const reload = () => refresh((n) => n + 1);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+
+  // Real-time SSE stream for instant LAN UI sync (CSS hot-swap + zero-interruption reload)
+  // and live auto-update progress notifications — adapted from Fridae's `events.ts`.
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let closed = false;
+    let reloadTimer: number | undefined;
+    let detachTyping: (() => void) | null = null;
+
+    const scheduleReload = (hash: string) => {
+      const key = hash || String(Date.now());
+      try {
+        if (sessionStorage.getItem(LIVE_HASH_KEY) === key) return;
+      } catch {
+        // ignore storage errors
+      }
+      const fire = () => {
+        if (reloadTimer) clearTimeout(reloadTimer);
+        if (detachTyping) {
+          detachTyping();
+          detachTyping = null;
+        }
+        try {
+          sessionStorage.setItem(LIVE_HASH_KEY, key);
+          const cur = viewRef.current;
+          sessionStorage.setItem(
+            LIVE_VIEW_KEY,
+            JSON.stringify({
+              panel: cur.panel,
+              scope: cur.scope,
+              query: cur.query,
+              selection: cur.selection,
+              sort: cur.sort,
+              grid: cur.grid,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+        notify("Updated Motif UI — reloading…");
+        window.setTimeout(() => window.location.reload(), 220);
+      };
+      const active = document.activeElement;
+      const typing =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement;
+      if (!typing || !active.value.trim()) {
+        fire();
+        return;
+      }
+      if (detachTyping) {
+        detachTyping();
+        detachTyping = null;
+      }
+      const bump = () => {
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = window.setTimeout(fire, 2000);
+      };
+      const onBlur = () => fire();
+      active.addEventListener("input", bump);
+      active.addEventListener("blur", onBlur);
+      detachTyping = () => {
+        active.removeEventListener("input", bump);
+        active.removeEventListener("blur", onBlur);
+      };
+      bump();
+    };
+
+    (async () => {
+      await ensureDesktopBase();
+      if (closed || typeof EventSource === "undefined") return;
+      es = new EventSource(url("events"));
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.kind === "ui_updated") {
+            const hash = String(msg.hash || "");
+            if (msg.css_only && hotSwapAppCss(hash)) {
+              notify("Updated Motif styles.");
+              reload();
+              return;
+            }
+            scheduleReload(hash);
+          } else if (msg.kind === "update_status" && msg.update) {
+            setStatus((prev) =>
+              prev ? { ...prev, update: msg.update } : prev,
+            );
+          } else if (msg.kind === "update_restarting") {
+            notify(
+              `Installing Motif ${msg.version || "update"} — reopening…`,
+            );
+          }
+        } catch {
+          // ignore malformed SSE payload
+        }
+      };
+    })();
+
+    return () => {
+      closed = true;
+      if (reloadTimer) clearTimeout(reloadTimer);
+      if (detachTyping) detachTyping();
+      es?.close();
+    };
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
     let active = false;
@@ -555,6 +743,52 @@ export function useStore() {
     }
     return ok;
   }
+  async function updateAction(action: string, value?: unknown) {
+    try {
+      const r = await api<{ ok?: boolean; update?: UpdateState }>("update", {
+        action,
+        ...(value !== undefined ? { value } : {}),
+      });
+      if (r.update) {
+        setStatus((prev) => (prev ? { ...prev, update: r.update } : prev));
+      }
+      window.setTimeout(reload, 500);
+      return true;
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
+  async function uiSyncAction(action: string, value?: unknown) {
+    try {
+      const r = await api<{ ok?: boolean; ui_sync?: UiSyncState }>("ui-sync", {
+        action,
+        ...(value !== undefined ? { value } : {}),
+      });
+      if (r.ui_sync) {
+        setStatus((prev) => (prev ? { ...prev, ui_sync: r.ui_sync } : prev));
+      }
+      window.setTimeout(reload, 500);
+      return true;
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
+  async function openReleasePage() {
+    const page =
+      status?.update?.page || "https://github.com/aprilfridae/motif/releases";
+    if (isTauri) {
+      try {
+        const { openUrl } = await import("@tauri-apps/plugin-opener");
+        await openUrl(page);
+        return;
+      } catch {
+        // fallback below
+      }
+    }
+    window.open(page, "_blank", "noopener,noreferrer");
+  }
   return {
     ...view,
     update,
@@ -601,6 +835,9 @@ export function useStore() {
     enrollFolder,
     pickLocalFolder,
     removeFolder,
+    updateAction,
+    uiSyncAction,
+    openReleasePage,
   };
 }
 export const Workspace = createContext<ReturnType<typeof useStore>>(null!);

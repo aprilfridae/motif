@@ -388,6 +388,33 @@ function Sidebar({ launch }: { launch: () => void }) {
         )}
       </div>
 
+      {(() => {
+        const u = status?.update;
+        const ready = u?.status === "ready";
+        const busy = u?.status === "downloading";
+        if (!ready && !busy) return null;
+        return (
+          <button
+            type="button"
+            className={"upd-pill" + (busy ? " busy" : "")}
+            id="b-update"
+            title={
+              ready
+                ? `Motif v${u?.latest || ""}${u?.notes ? `\n\n${u.notes}` : ""}`
+                : undefined
+            }
+            disabled={!ready}
+            onClick={() => {
+              if (ready) void w.updateAction("install");
+            }}
+          >
+            {ready
+              ? "Restart to update"
+              : `Updating ${Math.round((u?.progress || 0) * 100)}%`}
+          </button>
+        );
+      })()}
+
       <div className="dock">
         <SlideTabs
           cls="dock-tabs"

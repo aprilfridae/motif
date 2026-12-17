@@ -18,12 +18,46 @@ import { FridaeSwitch } from "./fridae/Controls";
 import { MotifLogo } from "./fridae/MotifBrand";
 
 export function Extensions() {
-  const { status, settingsSection, roots } = useWorkspace();
+  const w = useWorkspace();
+  const { status, settingsSection, roots } = w;
   const [openIdx, setOpenIdx] = useState<number | null>(null);
   const [autoInspect, setAutoInspect] = useState(true);
   const [watchLive, setWatchLive] = useState(true);
   const [blenderReceipts, setBlenderReceipts] = useState(true);
   const [mcpBridge, setMcpBridge] = useState(true);
+  const [syncFoldOpen, setSyncFoldOpen] = useState(true);
+  const [serverDraft, setServerDraft] = useState<string | null>(null);
+
+  const u = status?.update ?? {};
+  const sync = status?.ui_sync ?? {};
+  const ver = status?.version || u.current || "0.1.2";
+  const ch = u.channel === "dev" ? "dev" : "stable";
+  const effectiveServer = serverDraft ?? sync.server_url ?? "http://10.0.1.8:47291";
+
+  const updateTexts: Record<string, string> = {
+    idle: `Version ${ver}`,
+    checking: "Checking for updates…",
+    current: `Version ${ver} is the newest.`,
+    available: `Version ${u.latest} is available.${u.can_install ? " Press Check now to download it." : " Download it from the releases page."}`,
+    unavailable: `Version ${u.latest} is out, but a build for this system isn't ready yet.`,
+    downloading: `Downloading version ${u.latest} (${Math.round((u.progress || 0) * 100)}%)`,
+    ready: `Version ${u.latest} is downloaded and ready. Press Restart to update.`,
+    error: "Could not check for updates: " + (u.error || "no connection"),
+  };
+
+  const syncDesc = sync.is_host
+    ? `Hosting live UI bundle (${String(sync.hash || "").slice(0, 8) || "ready"}) for LAN & Tailscale desktop apps.`
+    : sync.enabled === false
+      ? "Off. Uses only the UI bundled inside this app."
+      : sync.status === "syncing"
+        ? "Syncing UI from host…"
+        : sync.status === "offline" || sync.status === "error"
+          ? `Waiting for sync host (${sync.error || "unreachable"}).`
+          : sync.active && sync.hash
+            ? `Live-synced UI (${String(sync.hash).slice(0, 8)})${sync.source ? ` from ${sync.source}` : ""}. Style & UI changes apply automatically.`
+            : sync.source
+              ? `UI matches ${sync.source}. Updates live automatically.`
+              : "Apply interface updates from your host computer automatically.";
 
   return (
     <div className="settings fr-enter">
@@ -153,22 +187,155 @@ export function Extensions() {
       {settingsSection === "about" && (
         <>
           <div className="tools">
-            <b>About</b>
+            <b>About &amp; Updates</b>
           </div>
-          <div className="line">
-            <div className="row" style={{ gap: 12, marginBottom: 10 }}>
-              <MotifLogo size={28} />
+
+          <div className="group">UPDATES</div>
+          <div className="line between" id="set-version">
+            <div className="row" style={{ gap: 12 }}>
+              <MotifLogo size={26} />
               <div>
-                <b>motif</b>
-                <small style={{ marginTop: 2 }}>
-                  Local-first creative catalog &amp; provenance tracker
+                <b>
+                  motif <span className="ab-ver">v{ver}</span>
+                </b>
+                <small style={{ marginTop: 3 }}>
+                  {u.status && updateTexts[u.status]
+                    ? updateTexts[u.status]
+                    : `Local-first creative catalog · ${roots.length} indexed ${roots.length === 1 ? "location" : "locations"}`}
                 </small>
               </div>
             </div>
-            <small>
-              Rust + SQLite WAL/FTS5 + AVX2 audio DSP · {roots.length} indexed{" "}
-              {roots.length === 1 ? "location" : "locations"}
-            </small>
+            <div className="row" style={{ gap: 8 }}>
+              {u.status === "ready" && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  id="upd-install"
+                  onClick={() => void w.updateAction("install")}
+                >
+                  Restart to update
+                </button>
+              )}
+              {u.status === "available" && !u.can_install && u.page && (
+                <button
+                  type="button"
+                  className="btn"
+                  id="upd-page"
+                  onClick={() => void w.openReleasePage()}
+                >
+                  Open releases page
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                id="upd-check"
+                disabled={u.status === "checking" || u.status === "downloading"}
+                onClick={() => void w.updateAction("check")}
+              >
+                Check now
+              </button>
+            </div>
+          </div>
+
+          <div className="line between" id="set-auto-update">
+            <div className="fill">
+              <b>Update automatically</b>
+              <small>Downloads verified updates in the background</small>
+            </div>
+            <FridaeSwitch
+              checked={u.auto !== false}
+              label={u.auto !== false ? "On" : "Off"}
+              onChange={(on) => void w.updateAction("auto", on)}
+            />
+          </div>
+
+          <div className="line" style={{ padding: "8px 10px" }}>
+            <button
+              type="button"
+              className="nav"
+              style={{ height: "auto", padding: "6px 6px" }}
+              onClick={() => setSyncFoldOpen((o) => !o)}
+            >
+              <span className="fill">
+                <b>Update channel &amp; live UI sync</b>
+              </span>
+              {syncFoldOpen ? <ChevronDown /> : <ChevronRight />}
+            </button>
+            <Grow open={syncFoldOpen}>
+              <div className="about-fold-body">
+                <div className="between about-subrow" id="set-update-channel">
+                  <div className="fill">
+                    <b>Update channel</b>
+                    <small>
+                      {ch === "dev"
+                        ? "Pulls rolling dev builds from your host or GitHub."
+                        : "Installs tagged Motif releases."}
+                    </small>
+                  </div>
+                  <SlideTabs
+                    label="Update channel"
+                    value={ch}
+                    onChange={(v) => {
+                      if (v !== ch) void w.updateAction("channel", v);
+                    }}
+                    items={[
+                      { id: "stable", label: "Stable" },
+                      { id: "dev", label: "Dev" },
+                    ]}
+                  />
+                </div>
+
+                <div className="between about-subrow" id="set-ui-sync">
+                  <div className="fill">
+                    <b>Live UI sync</b>
+                    <small>{syncDesc}</small>
+                  </div>
+                  <div className="row" style={{ gap: 8 }}>
+                    {!sync.is_host && sync.enabled !== false && (
+                      <button
+                        type="button"
+                        className="btn"
+                        id="ui-sync-now"
+                        onClick={() => void w.uiSyncAction("sync")}
+                      >
+                        Sync UI now
+                      </button>
+                    )}
+                    {!sync.is_host && (
+                      <FridaeSwitch
+                        checked={sync.enabled !== false}
+                        label={sync.enabled !== false ? "On" : "Off"}
+                        onChange={(on) => void w.uiSyncAction("toggle", on)}
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {!sync.is_host && (
+                  <form
+                    className="row about-subrow"
+                    style={{ gap: 8 }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void w.uiSyncAction("set_url", effectiveServer);
+                      setServerDraft(null);
+                    }}
+                  >
+                    <input
+                      aria-label="Sync server address"
+                      className="sync-url-input fill"
+                      placeholder="http://10.0.1.8:47291"
+                      value={effectiveServer}
+                      onChange={(e) => setServerDraft(e.target.value)}
+                    />
+                    <button type="submit" className="btn">
+                      Save host
+                    </button>
+                  </form>
+                )}
+              </div>
+            </Grow>
           </div>
         </>
       )}

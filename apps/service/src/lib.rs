@@ -3,27 +3,43 @@
 //! Used both by the standalone `motifd` CLI daemon and embedded in-process inside
 //! the Tauri 2 desktop application for macOS, Windows, and Linux.
 
+pub mod config;
+pub mod events;
+pub mod ui_sync;
+pub mod updater;
+
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::{header, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::{header, HeaderMap, StatusCode, Uri},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use broker::{seed_north_fixture, Broker, BrokerError, LinkDecisionRequest, SearchParams};
+use config::ConfigStore;
+use events::EventBus;
+use futures_util::stream::unfold;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::services::{ServeDir, ServeFile};
+use ui_sync::{UiSyncManager, APP_VERSION};
+use updater::{ShutdownFn, UpdateManager};
 
 pub struct ServiceConfig {
+    pub bind_addr: [u8; 4],
     pub port: u16,
     pub db_path: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub demo_dir: Option<PathBuf>,
     pub static_dir: Option<PathBuf>,
     /// When true, only seeds `demo_dir` if the catalog has zero enrolled roots.
@@ -32,24 +48,38 @@ pub struct ServiceConfig {
     pub prune_sample_dir: Option<PathBuf>,
     /// When true, falls back to an OS-assigned localhost port if `port` is busy.
     pub fallback_ephemeral_port: bool,
+    /// When true, this instance hosts UI sync bundles and release proxy endpoints for LAN/Tailscale peers.
+    pub is_sync_host: bool,
+    /// When true, spawns background UI sync and auto-update watcher threads.
+    pub start_background_tasks: bool,
+    /// Optional graceful shutdown hook invoked when applying a desktop auto-update.
+    pub shutdown_hook: Option<ShutdownFn>,
 }
 
 impl Default for ServiceConfig {
     fn default() -> Self {
         Self {
+            bind_addr: [127, 0, 0, 1],
             port: 47291,
             db_path: None,
+            data_dir: None,
             demo_dir: None,
             static_dir: None,
             seed_demo_if_empty: false,
             prune_sample_dir: None,
             fallback_ephemeral_port: false,
+            is_sync_host: false,
+            start_background_tasks: true,
+            shutdown_hook: None,
         }
     }
 }
 
 struct AppState {
     broker: Mutex<Broker>,
+    events: EventBus,
+    ui_sync: Arc<UiSyncManager>,
+    updater: Arc<UpdateManager>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,7 +186,15 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Err(e) => return map_err(e).into_response(),
     };
     match broker.status(&grant) {
-        Ok(res) => Json(res).into_response(),
+        Ok(res) => {
+            let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("version".into(), json!(APP_VERSION));
+                obj.insert("update".into(), state.updater.state());
+                obj.insert("ui_sync".into(), state.ui_sync.state());
+            }
+            Json(val).into_response()
+        }
         Err(e) => map_err(e).into_response(),
     }
 }
@@ -522,6 +560,263 @@ async fn post_indexing_pause(
     Json(json!({ "ok": true, "paused": body.paused })).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct UiSyncFileQuery {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UiSyncActionBody {
+    action: String,
+    value: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateActionBody {
+    action: String,
+    value: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAssetQuery {
+    id: Option<u64>,
+    name: String,
+    dev: Option<u8>,
+}
+
+fn static_mime_type(rel: &str) -> &'static str {
+    let low = rel.to_ascii_lowercase();
+    if low.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if low.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if low.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".woff2") {
+        "font/woff2"
+    } else if low.ends_with(".woff") {
+        "font/woff"
+    } else if low.ends_with(".ttf") {
+        "font/ttf"
+    } else if low.ends_with(".ico") {
+        "image/x-icon"
+    } else if low.ends_with(".wasm") {
+        "application/wasm"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+async fn get_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let rx = state.events.subscribe();
+    let stream = unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    return Some((Ok::<SseEvent, Infallible>(SseEvent::default().data(msg)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn get_ui_sync_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.ui_sync.state())
+}
+
+async fn get_ui_sync_manifest(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (headers, Json(state.ui_sync.manifest_api()))
+}
+
+async fn get_ui_sync_file(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UiSyncFileQuery>,
+) -> Response {
+    let Some(path) = state.ui_sync.resolve_file(&q.path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "unreadable").into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        static_mime_type(&q.path).parse().unwrap(),
+    );
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn post_ui_sync(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UiSyncActionBody>,
+) -> impl IntoResponse {
+    match body.action.as_str() {
+        "sync" => {
+            let mgr = Arc::clone(&state.ui_sync);
+            tokio::task::spawn_blocking(move || {
+                let _ = mgr.sync_now();
+            });
+        }
+        "toggle" => {
+            let on = body.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
+            state.ui_sync.set_enabled(on);
+            if on {
+                let mgr = Arc::clone(&state.ui_sync);
+                tokio::task::spawn_blocking(move || {
+                    let _ = mgr.sync_now();
+                });
+            }
+        }
+        "set_url" => {
+            let url = body.value.as_ref().and_then(Value::as_str).unwrap_or("");
+            state.ui_sync.set_server_url(url);
+            let mgr = Arc::clone(&state.ui_sync);
+            tokio::task::spawn_blocking(move || {
+                let _ = mgr.sync_now();
+            });
+        }
+        "clear" => {
+            state.ui_sync.clear_live();
+        }
+        _ => {}
+    }
+    Json(json!({ "ok": true, "ui_sync": state.ui_sync.state() }))
+}
+
+async fn get_update_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.updater.state())
+}
+
+async fn post_update(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<UpdateActionBody>,
+) -> Response {
+    match body.action.as_str() {
+        "check" => {
+            let upd = Arc::clone(&state.updater);
+            tokio::task::spawn_blocking(move || {
+                let _ = upd.check_now(Some(true));
+            });
+        }
+        "auto" => {
+            let on = body.value.as_ref().and_then(Value::as_bool).unwrap_or(true);
+            state.updater.set_auto(on);
+        }
+        "channel" => {
+            let ch = body
+                .value
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("stable");
+            state.updater.set_channel(ch);
+            let upd = Arc::clone(&state.updater);
+            tokio::task::spawn_blocking(move || {
+                let _ = upd.check_now(None);
+            });
+        }
+        "install" => {
+            if let Err(err) = state.updater.apply_and_restart() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err, "update": state.updater.state() })),
+                )
+                    .into_response();
+            }
+        }
+        _ => {}
+    }
+    Json(json!({ "ok": true, "update": state.updater.state() })).into_response()
+}
+
+async fn get_releases_latest(State(state): State<Arc<AppState>>) -> Response {
+    let upd = Arc::clone(&state.updater);
+    match tokio::task::spawn_blocking(move || upd.host_release_manifest("stable")).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_releases_dev(State(state): State<Arc<AppState>>) -> Response {
+    let upd = Arc::clone(&state.updater);
+    match tokio::task::spawn_blocking(move || upd.host_release_manifest("dev")).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_releases_asset(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReleaseAssetQuery>,
+) -> Response {
+    let upd = Arc::clone(&state.updater);
+    let dev = q.dev.unwrap_or(0) != 0;
+    let name = q.name.clone();
+    let path_res =
+        tokio::task::spawn_blocking(move || upd.host_release_asset(dev, q.id, &name)).await;
+    let path = match path_res {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "asset unreadable").into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn serve_ui_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let raw = uri.path().trim_start_matches('/');
+    let rel = if raw.is_empty() { "index.html" } else { raw };
+    let resolved = state
+        .ui_sync
+        .resolve_file(rel)
+        .or_else(|| {
+            if !rel.contains('.') {
+                state.ui_sync.resolve_file("index.html")
+            } else {
+                None
+            }
+        });
+    let Some(path) = resolved else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, "unreadable").into_response();
+    };
+    let effective_rel = if path.file_name().and_then(|n| n.to_str()) == Some("index.html") {
+        "index.html"
+    } else {
+        rel
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        static_mime_type(effective_rel).parse().unwrap(),
+    );
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
 pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
     let broker = match cfg.db_path {
         Some(ref p) => {
@@ -561,12 +856,50 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         }
     }
 
+    let effective_data_dir = cfg
+        .data_dir
+        .clone()
+        .or_else(|| cfg.db_path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
+    let config = Arc::new(ConfigStore::open(effective_data_dir.as_deref()));
+    let events = EventBus::new();
+    let ui_sync = UiSyncManager::new(
+        effective_data_dir.clone(),
+        cfg.static_dir.clone(),
+        cfg.is_sync_host,
+        Arc::clone(&config),
+        events.clone(),
+    );
+    let updater = UpdateManager::new(
+        effective_data_dir,
+        cfg.is_sync_host,
+        Arc::clone(&config),
+        events.clone(),
+    );
+    if let Some(ref hook) = cfg.shutdown_hook {
+        updater.set_shutdown_hook(Arc::clone(hook));
+    }
+    if cfg.start_background_tasks {
+        ui_sync.spawn_watcher();
+        updater.spawn_background_checker();
+    }
+
     let state = Arc::new(AppState {
         broker: Mutex::new(broker),
+        events,
+        ui_sync,
+        updater,
     });
 
     let api = Router::new()
         .route("/api/v1/status", get(get_status))
+        .route("/api/v1/events", get(get_events))
+        .route("/api/v1/ui-sync", get(get_ui_sync_state).post(post_ui_sync))
+        .route("/api/v1/ui-sync/manifest", get(get_ui_sync_manifest))
+        .route("/api/v1/ui-sync/file", get(get_ui_sync_file))
+        .route("/api/v1/update", get(get_update_state).post(post_update))
+        .route("/api/v1/releases/latest", get(get_releases_latest))
+        .route("/api/v1/releases/dev", get(get_releases_dev))
+        .route("/api/v1/releases/asset", get(get_releases_asset))
         .route("/api/v1/local/suggestions", get(get_local_suggestions))
         .route("/api/v1/search", get(get_search))
         .route("/api/v1/item/{revision_id}", get(get_item))
@@ -579,31 +912,33 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         .route("/api/v1/roots/enroll", post(post_root_enroll))
         .route("/api/v1/roots/{root_id}/online", post(post_root_online))
         .route("/api/v1/roots/{root_id}/remove", post(post_root_remove))
-        .route("/api/v1/indexing/pause", post(post_indexing_pause))
-        .with_state(state)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any),
-        );
+        .route("/api/v1/indexing/pause", post(post_indexing_pause));
 
-    let app = if let Some(ref dir) = cfg.static_dir {
-        let index = dir.join("index.html");
-        api.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
+    let app = if cfg.static_dir.is_some() {
+        api.fallback(get(serve_ui_fallback))
     } else {
         api
-    };
+    }
+    .with_state(state)
+    .layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any),
+    );
     Ok(app)
 }
 
 pub async fn bind_listener(cfg: &ServiceConfig) -> std::io::Result<tokio::net::TcpListener> {
-    let preferred = SocketAddr::from(([127, 0, 0, 1], cfg.port));
+    let preferred = SocketAddr::from((cfg.bind_addr, cfg.port));
     match tokio::net::TcpListener::bind(preferred).await {
         Ok(l) => Ok(l),
         Err(e) if cfg.fallback_ephemeral_port => {
-            eprintln!("motifd port {} busy ({e}), binding ephemeral localhost port", cfg.port);
-            tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await
+            eprintln!(
+                "motifd port {} busy ({e}), binding ephemeral localhost port",
+                cfg.port
+            );
+            tokio::net::TcpListener::bind(SocketAddr::from((cfg.bind_addr, 0))).await
         }
         Err(e) => Err(e),
     }

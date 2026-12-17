@@ -100,10 +100,10 @@ jobs:
           releaseBody: |
             ## Motif Desktop Release
 
-            Self-contained local-first creative media catalog, audio audition, and provenance tracker with the embedded Rust/SQLite engine bundled inside the app.
+            Self-contained local-first creative media catalog, audio audition, and provenance tracker with the embedded Rust/SQLite engine bundled inside the app — plus verified auto-updates and instant LAN/Tailscale live UI sync.
 
             ### Downloads
-            - **macOS (Apple Silicon + Intel):** `Motif_*_universal.dmg`
+            - **macOS (Apple Silicon + Intel):** `Motif_*_universal.dmg` (auto-updates use `Motif_universal.app.tar.gz`)
             - **Windows (x64):** `Motif_*_x64-setup.exe` or `Motif_*_x64_en-US.msi`
             - **Linux (x64):** `Motif_*_amd64.AppImage` or `Motif_*_amd64.deb`
           releaseDraft: ${{ inputs.draft == true }}

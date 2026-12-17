@@ -137,10 +137,16 @@ impl MemoryCatalogSink {
                 .locations
                 .get(id)
                 .filter(|l| {
+                    let key_ok = if l.fs_key.is_some() {
+                        l.fs_key == file.fs_key
+                    } else {
+                        file.fs_key.is_none()
+                            && l.size_bytes == file.bytes
+                            && l.mtime_ns == file.mtime_ns
+                    };
                     l.live
                         && l.root_id == root
-                        && l.fs_key.is_some()
-                        && l.fs_key == file.fs_key
+                        && key_ok
                         && l.digest.is_some()
                         && l.digest == file.digest
                 })

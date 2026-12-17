@@ -21,7 +21,9 @@ function wav() {
 }
 test.beforeEach(async ({ page }) => {
   let online = true,
-    paused = false;
+    paused = false,
+    autoUpdate = true,
+    uiSyncEnabled = true;
   const peaks = Array.from(
     { length: 200 },
     (_, i) => 0.1 + Math.abs(Math.sin(i * 3) * Math.sin(i * 0.07)) * 0.85,
@@ -60,8 +62,49 @@ test.beforeEach(async ({ page }) => {
     const req = route.request(),
       p = new URL(req.url()).pathname.slice(8),
       id = p.split("/").pop()!;
+    if (p === "events") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: ": keepalive\n\n",
+      });
+    }
     if (p === "indexing/pause") paused = req.postDataJSON().paused;
     if (p === "roots/ssd/online") online = req.postDataJSON().online;
+    if (p === "update" && req.method() === "POST") {
+      const b = req.postDataJSON();
+      if (b.action === "auto") autoUpdate = !!b.value;
+      return route.fulfill({
+        json: {
+          ok: true,
+          update: {
+            current: "0.1.2",
+            latest: "0.1.2",
+            status: "current",
+            auto: autoUpdate,
+            channel: "stable",
+            can_install: true,
+          },
+        },
+      });
+    }
+    if (p === "ui-sync" && req.method() === "POST") {
+      const b = req.postDataJSON();
+      if (b.action === "toggle") uiSyncEnabled = !!b.value;
+      return route.fulfill({
+        json: {
+          ok: true,
+          ui_sync: {
+            enabled: uiSyncEnabled,
+            active: uiSyncEnabled,
+            status: uiSyncEnabled ? "synced" : "idle",
+            hash: "a1b2c3d4e5f60718",
+            source: "10.0.1.8:47291",
+            server_url: "http://10.0.1.8:47291",
+          },
+        },
+      });
+    }
     if (p.startsWith("preview/audio/")) {
       const b = wav();
       const offset = Number(
@@ -81,6 +124,23 @@ test.beforeEach(async ({ page }) => {
     const json =
       p === "status"
         ? {
+            version: "0.1.2",
+            update: {
+              current: "0.1.2",
+              latest: "0.1.2",
+              status: "current",
+              auto: autoUpdate,
+              channel: "stable",
+              can_install: true,
+            },
+            ui_sync: {
+              enabled: uiSyncEnabled,
+              active: uiSyncEnabled,
+              status: uiSyncEnabled ? "synced" : "idle",
+              hash: "a1b2c3d4e5f60718",
+              source: "10.0.1.8:47291",
+              server_url: "http://10.0.1.8:47291",
+            },
             roots: [
               {
                 id: "ssd",
@@ -310,4 +370,15 @@ test("virtual grid restores its position and search when returning from a projec
   await expect(field).toHaveValue("Horizon");
   await page.getByRole("button", { name: "List", exact: true }).click();
   await expect(page.locator(".simple").first()).toBeVisible();
+});
+test("settings about displays auto-update and live UI sync controls", async ({
+  page,
+}) => {
+  await page.getByRole("button", { name: "Go to Settings" }).click();
+  await page.getByRole("button", { name: "About" }).click();
+  await expect(page.locator("#set-version")).toContainText("v0.1.2");
+  await expect(page.locator("#set-version")).toContainText("newest");
+  await expect(page.locator("#set-ui-sync")).toContainText("Live-synced UI");
+  await page.locator("#upd-check").click();
+  await page.locator("#ui-sync-now").click();
 });

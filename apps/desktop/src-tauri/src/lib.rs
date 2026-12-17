@@ -2,7 +2,7 @@
 //! server directly in-process so macOS, Windows, and Linux users launch a single
 //! self-contained desktop app with zero background daemon setup.
 
-use motif_service::{bind_listener, build_router, ServiceConfig};
+use motif_service::{bind_listener, build_router, serve_router, ServiceConfig};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -80,7 +80,7 @@ pub fn run() {
                         }
                     }
                     let _ = tx.send(Ok(base));
-                    if let Err(e) = axum::serve(listener, router).await {
+                    if let Err(e) = serve_router(listener, router).await {
                         eprintln!("motif embedded service stopped: {e}");
                     }
                 });

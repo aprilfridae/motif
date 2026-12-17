@@ -456,11 +456,15 @@ pub async fn bind_listener(cfg: &ServiceConfig) -> std::io::Result<tokio::net::T
     }
 }
 
+pub async fn serve_router(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(listener, app).await
+}
+
 pub async fn run_server(cfg: ServiceConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = build_router(&cfg)?;
     let listener = bind_listener(&cfg).await?;
     let addr = listener.local_addr()?;
     eprintln!("motifd listening on http://{addr}");
-    axum::serve(listener, app).await?;
+    serve_router(listener, app).await?;
     Ok(())
 }

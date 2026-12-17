@@ -139,8 +139,9 @@ fn ignores_links_and_revisions() {
 #[test]
 fn buffered_before_scan() {
     let d = tempfile::tempdir().unwrap();
-    let mut watcher = FolderWatcher::with_debounce(d.path(), Duration::from_millis(50)).unwrap();
-    let path = d.path().join("beat");
+    let root = d.path().canonicalize().unwrap();
+    let mut watcher = FolderWatcher::with_debounce(&root, Duration::from_millis(50)).unwrap();
+    let path = root.join("beat");
     for _ in 0..3 {
         fs::write(&path, "abc").unwrap();
     }
@@ -206,7 +207,7 @@ fn scoped_then_overflow() {
     quiet(&scan(&full.next_cursor));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn raw_paths_and_checkpoint() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

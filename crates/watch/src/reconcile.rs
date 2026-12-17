@@ -240,14 +240,11 @@ fn stable_digest(
     Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
-// Use native Unix bytes, and little-endian UTF-16 units on Windows.
+// Use native Unix bytes on Unix, and UTF-8 forward-slash relative paths on Windows
+// so catalog search, FTS5, and reader reference resolution share one canonical format.
 #[cfg(windows)]
 fn encode(path: &Path) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
+    path.to_string_lossy().replace('\\', "/").into_bytes()
 }
 #[cfg(not(windows))]
 fn encode(path: &Path) -> Vec<u8> {
@@ -258,18 +255,11 @@ fn decode(raw: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::OsStr::from_bytes(raw).into()
 }
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn decode(raw: &[u8]) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    let wide = raw
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect::<Vec<_>>();
-    std::ffi::OsString::from_wide(&wide).into()
-}
-#[cfg(not(any(unix, windows)))]
-fn decode(raw: &[u8]) -> PathBuf {
-    String::from_utf8_lossy(raw).into_owned().into()
+    String::from_utf8_lossy(raw)
+        .split('/')
+        .collect::<PathBuf>()
 }
 
 fn online(
@@ -542,21 +532,61 @@ fn scan(
             ambiguous.insert(key);
         }
     }
+    // Conservative move fallback for platforms without stable inode keys (Windows):
+    // pair only when a single missing location and a single newly-observed path share
+    // the exact same (digest, size_bytes, mtime_ns).
+    let mut missing_by_content: HashMap<(&str, u64, i64), Option<&KnownLocation>> = HashMap::new();
+    for l in &known {
+        if missing.contains_key(&l.id) && l.fs_key.is_none() {
+            if let Some(dig) = l.digest.as_deref() {
+                let sig = (dig, l.size_bytes, l.mtime_ns);
+                missing_by_content
+                    .entry(sig)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(l));
+            }
+        }
+    }
+    let mut new_by_content: HashMap<(&str, u64, i64), usize> = HashMap::new();
+    for file in &observed {
+        if file.fs_key.is_none() && !by_path.contains_key(file.relpath.as_slice()) {
+            if let Some(dig) = file.digest.as_deref() {
+                *new_by_content
+                    .entry((dig, file.bytes, file.mtime_ns))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
     let mut batch_start = 0usize;
     for (idx, file) in observed.iter().enumerate() {
-        let source = file
-            .fs_key
-            .as_ref()
-            .filter(|k| !ambiguous.contains(k))
-            .and_then(|k| sources.get(k))
-            .filter(|l| {
-                missing.contains_key(&l.id)
-                    && !by_path.contains_key(file.relpath.as_slice())
-                    && l.digest.is_some()
-                    && l.digest == file.digest
-                    && l.size_bytes == file.bytes
-                    && l.mtime_ns == file.mtime_ns
-            });
+        let source = if let Some(k) = file.fs_key.as_ref() {
+            (!ambiguous.contains(k))
+                .then(|| sources.get(k).copied())
+                .flatten()
+                .filter(|l| {
+                    missing.contains_key(&l.id)
+                        && !by_path.contains_key(file.relpath.as_slice())
+                        && l.digest.is_some()
+                        && l.digest == file.digest
+                        && l.size_bytes == file.bytes
+                        && l.mtime_ns == file.mtime_ns
+                })
+        } else if !by_path.contains_key(file.relpath.as_slice()) {
+            file.digest.as_deref().and_then(|dig| {
+                let sig = (dig, file.bytes, file.mtime_ns);
+                if new_by_content.get(&sig).copied() == Some(1) {
+                    missing_by_content
+                        .get(&sig)
+                        .copied()
+                        .flatten()
+                        .filter(|l| missing.contains_key(&l.id))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         if let Some(l) = source {
             if batch_start < idx {
                 for outcome in sink.observe_batch(&root.id, &observed[batch_start..idx])? {

@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
           - platform: windows-latest
             args: ""
             label: windows-x64
-          - platform: ubuntu-22.04
+          - platform: ubuntu-24.04
             args: ""
             label: linux-x64
     runs-on: ${{ matrix.platform }}
@@ -56,12 +56,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Linux Tauri 2 system libraries
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
             libgtk-3-dev \

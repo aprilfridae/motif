@@ -61,6 +61,12 @@ pub struct AudioFeatures {
     pub loudness_lufs: Option<f64>,
     pub peaks_json: String,
     pub timbre_vec: Option<Vec<u8>>,
+    #[serde(default)]
+    pub semantic_vec: Option<Vec<u8>>,
+    #[serde(default)]
+    pub descriptors_json: String,
+    #[serde(default)]
+    pub recipe_version: String,
 }
 
 fn insert_segment(db: &Connection, rev: &str, recipe: &str, s: &SegmentInput<'_>) -> Result<i64> {
@@ -275,12 +281,14 @@ impl Catalog {
         self.conn()
             .prepare_cached(
                 "INSERT INTO audio_features(digest,sample_rate,channels,bit_depth,
-                duration_ms,bpm,musical_key,loudness_lufs,peaks_json,timbre_vec)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(digest) DO UPDATE SET
+                duration_ms,bpm,musical_key,loudness_lufs,peaks_json,timbre_vec,
+                semantic_vec,descriptors_json,recipe_version)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) ON CONFLICT(digest) DO UPDATE SET
                 sample_rate=excluded.sample_rate, channels=excluded.channels, bit_depth=excluded.bit_depth,
                 duration_ms=excluded.duration_ms,bpm=excluded.bpm,musical_key=excluded.musical_key,
                 loudness_lufs=excluded.loudness_lufs,peaks_json=excluded.peaks_json,
-                timbre_vec=excluded.timbre_vec",
+                timbre_vec=excluded.timbre_vec,semantic_vec=excluded.semantic_vec,
+                descriptors_json=excluded.descriptors_json,recipe_version=excluded.recipe_version",
             )?
             .execute(params![
                 f.digest,
@@ -292,7 +300,10 @@ impl Catalog {
                 f.musical_key,
                 f.loudness_lufs,
                 f.peaks_json,
-                f.timbre_vec
+                f.timbre_vec,
+                f.semantic_vec,
+                f.descriptors_json,
+                f.recipe_version
             ])?;
         Ok(())
     }
@@ -300,7 +311,8 @@ impl Catalog {
     pub fn get_audio_features(&self, digest: &str) -> Result<Option<AudioFeatures>> {
         let mut stmt = self.conn().prepare_cached(
             "SELECT digest,sample_rate,channels,bit_depth,duration_ms,bpm,musical_key,
-             loudness_lufs,peaks_json,timbre_vec FROM audio_features WHERE digest=?1",
+             loudness_lufs,peaks_json,timbre_vec,semantic_vec,descriptors_json,recipe_version
+             FROM audio_features WHERE digest=?1",
         )?;
         Ok(stmt
             .query_row([digest], |r| {
@@ -315,6 +327,9 @@ impl Catalog {
                     loudness_lufs: r.get(7)?,
                     peaks_json: r.get(8)?,
                     timbre_vec: r.get(9)?,
+                    semantic_vec: r.get(10)?,
+                    descriptors_json: r.get(11)?,
+                    recipe_version: r.get(12)?,
                 })
             })
             .optional()?)

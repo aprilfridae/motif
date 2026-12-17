@@ -157,7 +157,10 @@ function splitName(name: string): [string, string] {
 function formatWhy(item: Item, linkCount: number): string {
   const parts: string[] = [];
   for (const raw of item.why || []) {
-    if (raw.startsWith("exact:")) parts.push(`Exact match “${raw.slice(6)}”`);
+    if (raw.startsWith("acoustic:")) {
+      const clean = raw.slice(9);
+      parts.push(clean.charAt(0).toUpperCase() + clean.slice(1));
+    } else if (raw.startsWith("exact:")) parts.push(`Exact match “${raw.slice(6)}”`);
     else if (raw.startsWith("phrase:")) parts.push(`Phrase “${raw.slice(7)}”`);
     else if (raw.startsWith("lyrics:")) parts.push(`Lyric match “${raw.slice(7)}”`);
     else if (raw.startsWith("metadata:")) parts.push(`Tag match “${raw.slice(9)}”`);
@@ -167,11 +170,14 @@ function formatWhy(item: Item, linkCount: number): string {
     else if (raw === "fuzzy") parts.push("Close filename match");
     else if (raw) parts.push(raw);
   }
-  const uniq = Array.from(new Set(parts)).slice(0, 3);
+  const uniq = Array.from(new Set(parts)).slice(0, 4);
   if (linkCount > 0) {
     uniq.push(`Linked to ${linkCount} ${linkCount === 1 ? "file" : "files"}`);
   }
   if (!uniq.length) {
+    if (item.audio?.acoustic_tags?.length) {
+      return `Sound character · ${item.audio.acoustic_tags.slice(0, 4).join(", ")}`;
+    }
     return item.online
       ? `Indexed from ${item.root_label || "local folder"}`
       : `Offline drive · cached metadata from ${item.root_label || "archive"}`;
@@ -254,6 +260,9 @@ function startMsFromLocator(loc: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+const canAudition = (item?: Item): item is Item =>
+  !!item && !!item.preview_url && isAudio(item) && available(item);
+
 export function Launcher({ close }: { close: () => void }) {
   const modal = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -264,7 +273,7 @@ export function Launcher({ close }: { close: () => void }) {
   const detailCache = useRef<Map<string, Detail>>(new Map());
 
   const w = useWorkspace();
-  const { go, scope } = w;
+  const { go, scope, epoch } = w;
   const [q, type] = useState("");
   const [items, setItems] = useState<Item[]>([]);
   const [active, focus] = useState(0);
@@ -335,7 +344,7 @@ export function Launcher({ close }: { close: () => void }) {
       c.abort();
       clearTimeout(t);
     };
-  }, [q, scope]);
+  }, [q, scope, epoch]);
 
   const activeFilter = FILTERS[filterIdx]?.id ?? "all";
 
@@ -553,7 +562,7 @@ export function Launcher({ close }: { close: () => void }) {
 
   const toggleAudition = useCallback(
     (item?: Item, seekSec?: number) => {
-      if (!item || !isAudio(item) || !available(item)) return;
+      if (!canAudition(item)) return;
       const a = ensureAudio();
       const targetSrc = audioUrl(item);
       if (playingId === item.revision_id && seekSec === undefined) {
@@ -576,7 +585,7 @@ export function Launcher({ close }: { close: () => void }) {
 
   const seekAudio = useCallback(
     (sec: number) => {
-      if (!activeItem || !isAudio(activeItem) || !available(activeItem)) return;
+      if (!canAudition(activeItem)) return;
       const dur = audioDuration || (activeItem.audio?.duration_ms ?? 0) / 1000;
       const clamped = Math.max(0, dur ? Math.min(dur, sec) : sec);
       const a = ensureAudio();
@@ -629,6 +638,7 @@ export function Launcher({ close }: { close: () => void }) {
   }, [selIdx, flat.length]);
 
   const isSelectedAudio = !!activeItem && isAudio(activeItem);
+  const canPlayActive = canAudition(activeItem);
   const isPlaying = !!activeItem && playingId === activeItem.revision_id;
   const totalDurSec =
     audioDuration ||
@@ -688,7 +698,7 @@ export function Launcher({ close }: { close: () => void }) {
           cycleFilter(e.shiftKey ? -1 : 1);
         } else if (
           (e.key === "ArrowRight" || e.key === "ArrowLeft") &&
-          isSelectedAudio &&
+          canPlayActive &&
           (!editing || e.target !== inputRef.current)
         ) {
           e.preventDefault();
@@ -709,7 +719,7 @@ export function Launcher({ close }: { close: () => void }) {
           activeRow.run();
         } else if (
           e.key === " " &&
-          isSelectedAudio &&
+          canPlayActive &&
           (e.shiftKey || !editing || e.target !== inputRef.current || !q.length)
         ) {
           e.preventDefault();
@@ -907,7 +917,7 @@ export function Launcher({ close }: { close: () => void }) {
                   </div>
 
                   {/* Audio live transport + scrubbable waveform */}
-                  {isSelectedAudio && (
+                  {canPlayActive && (
                     <div className="pal-transport">
                       <button
                         type="button"
@@ -1016,9 +1026,7 @@ export function Launcher({ close }: { close: () => void }) {
                           q={q}
                         />
                       </p>
-                      {isSelectedAudio &&
-                        firstCueSec !== null &&
-                        available(activeItem) && (
+                      {canPlayActive && firstCueSec !== null && (
                           <button
                             type="button"
                             className="pal-cue"
@@ -1150,6 +1158,44 @@ export function Launcher({ close }: { close: () => void }) {
                     </p>
                   </div>
 
+                  {/* Acoustic tags (when audio has measured sound descriptors) */}
+                  {activeItem.audio?.acoustic_tags &&
+                    activeItem.audio.acoustic_tags.length > 0 && (
+                      <div className="pal-links-sec">
+                        <h4>Sound character</h4>
+                        <div className="pal-chips">
+                          {activeItem.audio.acoustic_tags.slice(0, 5).map((tag) => (
+                            <button
+                              key={tag}
+                              type="button"
+                              className="pal-chip"
+                              onClick={() => {
+                                type(tag);
+                                focus(0);
+                              }}
+                            >
+                              <span>{tag}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                  {/* Design color palette swatches */}
+                  {Array.isArray(meta.palette) && meta.palette.length > 0 && (
+                    <div className="pal-links-sec">
+                      <h4>Palette</h4>
+                      <div className="swatch-row">
+                        {(meta.palette as string[]).slice(0, 5).map((hex) => (
+                          <span key={hex} className="swatch-pill" title={hex}>
+                            <i style={{ background: hex }} />
+                            {hex}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Used in / Linked files chips */}
                   {linkedEdges.length > 0 && (
                     <div className="pal-links-sec">
@@ -1196,7 +1242,7 @@ export function Launcher({ close }: { close: () => void }) {
         </span>
         <button
           type="button"
-          disabled={!isSelectedAudio || !activeItem || !available(activeItem)}
+          disabled={!canPlayActive}
           onClick={() => toggleAudition(activeItem)}
         >
           <kbd>Space</kbd> {isPlaying ? "Pause" : "Audition"}

@@ -141,7 +141,10 @@ CREATE TABLE IF NOT EXISTS audio_features(
   musical_key TEXT,
   loudness_lufs REAL,
   peaks_json TEXT NOT NULL DEFAULT '[]',
-  timbre_vec BLOB
+  timbre_vec BLOB,
+  semantic_vec BLOB,
+  descriptors_json TEXT NOT NULL DEFAULT '{}',
+  recipe_version TEXT NOT NULL DEFAULT 'dsp.v1'
 );
 
 -- A host intent persists before dispatch. A saved project and an unsaved

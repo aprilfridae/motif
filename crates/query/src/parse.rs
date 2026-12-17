@@ -135,6 +135,20 @@ fn constraint(q: &mut ParsedQuery, word: &str, rest: &str) -> Option<(ChipKind, 
     Some((kind, 0))
 }
 
+/// Standalone drum-machine model numbers and compact BPM values are musical
+/// concepts, not catalog IDs.
+fn is_musical_numeric_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let base = lower.strip_suffix('s').unwrap_or(&lower);
+    if matches!(base, "808" | "909" | "707" | "606" | "303") {
+        return true;
+    }
+    if let Some(prefix) = lower.strip_suffix("bpm") {
+        return !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 /// Unknown or incomplete constraints remain searchable text. The last valid
 /// BPM and key win, so removing a chip can restore the preceding value.
 pub fn parse_query(raw: &str) -> ParsedQuery {
@@ -186,7 +200,9 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
         || q.terms.last().is_some_and(|s| {
             s.rsplit_once('.').is_some_and(|(stem, ext)| {
                 !stem.is_empty() && !ext.is_empty() && ext.chars().all(char::is_alphanumeric)
-            }) || (q.terms.len() == 1 && (s.contains('_') || s.chars().any(|c| c.is_ascii_digit())))
+            }) || (q.terms.len() == 1
+                && !is_musical_numeric_token(s)
+                && (s.contains('_') || s.chars().any(|c| c.is_ascii_digit())))
         });
     q
 }

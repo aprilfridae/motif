@@ -88,6 +88,7 @@ export type Item = {
     loudness_lufs?: number;
     peaks_64: number[];
     peaks_200: number[];
+    acoustic_tags?: string[];
   };
   preview_url?: string;
   link_count: number;
@@ -489,6 +490,8 @@ export function useStore() {
             notify(
               `Installing Motif ${msg.version || "update"} — reopening…`,
             );
+          } else if (msg.kind === "catalog_changed") {
+            reload();
           }
         } catch {
           // ignore malformed SSE payload

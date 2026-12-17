@@ -3,8 +3,10 @@
 //! Used both by the standalone `motifd` CLI daemon and embedded in-process inside
 //! the Tauri 2 desktop application for macOS, Windows, and Linux.
 
+pub mod audio_stream;
 pub mod config;
 pub mod events;
+pub mod live_watch;
 pub mod ui_sync;
 pub mod updater;
 
@@ -22,16 +24,16 @@ use broker::{seed_north_fixture, Broker, BrokerError, LinkDecisionRequest, Searc
 use config::ConfigStore;
 use events::EventBus;
 use futures_util::stream::unfold;
+use live_watch::LiveWatchManager;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use ui_sync::{UiSyncManager, APP_VERSION};
 use updater::{ShutdownFn, UpdateManager};
 
@@ -76,10 +78,35 @@ impl Default for ServiceConfig {
 }
 
 struct AppState {
-    broker: Mutex<Broker>,
-    events: EventBus,
+    broker: Arc<Mutex<Broker>>,
+    events: Arc<EventBus>,
     ui_sync: Arc<UiSyncManager>,
     updater: Arc<UpdateManager>,
+    live_watch: Option<Arc<LiveWatchManager>>,
+    transcode_cache: Arc<audio_stream::TranscodeCache>,
+}
+
+fn sync_live_watch_roots(state: &AppState) {
+    let Some(ref lw) = state.live_watch else {
+        return;
+    };
+    let roots = {
+        let broker = state.broker.lock().unwrap();
+        broker
+            .catalog()
+            .list_roots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.online)
+            .map(|r| {
+                (
+                    r.id,
+                    PathBuf::from(String::from_utf8_lossy(&r.mount_path).into_owned()),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    lw.sync_roots(roots);
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,22 +313,6 @@ async fn get_audio_similar(
     }
 }
 
-fn audio_mime(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("mp3") => "audio/mpeg",
-        Some("flac") => "audio/flac",
-        Some("ogg") => "audio/ogg",
-        Some("m4a") => "audio/mp4",
-        Some("aif") | Some("aiff") => "audio/aiff",
-        _ => "audio/wav",
-    }
-}
-
 fn image_mime(path: &std::path::Path) -> Option<&'static str> {
     match path
         .extension()
@@ -314,6 +325,7 @@ fn image_mime(path: &std::path::Path) -> Option<&'static str> {
         Some("webp") => Some("image/webp"),
         Some("gif") => Some("image/gif"),
         Some("svg") => Some("image/svg+xml"),
+        Some("bmp") => Some("image/bmp"),
         _ => None,
     }
 }
@@ -410,58 +422,68 @@ async fn get_preview_audio(
         }
     };
 
-    let Ok(mut file) = File::open(&preview.file_path) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response();
-    };
-    let mime = audio_mime(&preview.file_path);
-    let total = file.metadata().map(|m| m.len()).unwrap_or(preview.size_bytes);
-    if total == 0 {
-        return (StatusCode::NO_CONTENT, "").into_response();
-    }
-
-    let range_hdr = headers
+    let range_str = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("bytes="));
+        .map(str::to_string);
 
-    if let Some(spec) = range_hdr {
-        let (start_s, end_s) = spec.split_once('-').unwrap_or((spec, ""));
-        let start = start_s.parse::<u64>().unwrap_or(0).min(total - 1);
-        let end = end_s
-            .parse::<u64>()
+    // Non-browser-native audio (AIFF, CAF, etc.): decode via pure-Rust symphonia
+    // and serve a cached 16-bit WAV. Concurrent Range/seek requests reuse the
+    // single-flight cache entry instead of re-decoding. If transcoding fails we
+    // reject with 415 rather than serving raw unplayable bytes.
+    if !audio_stream::browser_native_audio(&preview.file_path) {
+        let mtime_ns = std::fs::metadata(&preview.file_path)
             .ok()
-            .map(|e| e.min(total - 1))
-            .unwrap_or(total - 1)
-            .max(start);
-        let len = (end - start + 1).min(16 * 1024 * 1024);
-        let mut buf = vec![0u8; len as usize];
-        if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
-            return Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::ACCEPT_RANGES, "bytes")
-                .header(
-                    header::CONTENT_RANGE,
-                    format!("bytes {}-{}/{}", start, start + len - 1, total),
-                )
-                .header(header::CONTENT_LENGTH, len.to_string())
-                .body(axum::body::Body::from(buf))
-                .unwrap();
-        }
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let len = std::fs::metadata(&preview.file_path)
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(preview.size_bytes);
+        let mut hasher = Sha256::new();
+        hasher.update(preview.file_path.to_string_lossy().as_bytes());
+        hasher.update(b"|");
+        hasher.update(revision_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(mtime_ns.to_le_bytes());
+        hasher.update(b"|");
+        hasher.update(len.to_le_bytes());
+        let cache_key = hex::encode(hasher.finalize());
+
+        let cache = Arc::clone(&state.transcode_cache);
+        let path = preview.file_path.clone();
+        let transcoded = cache
+            .get_or_transcode(&cache_key, || async move {
+                match tokio::task::spawn_blocking(move || {
+                    let d = query::decode_audio_any(&path).map_err(|e| e.to_string())?;
+                    Ok::<Vec<u8>, String>(query::encode_mono_to_wav_bytes(
+                        &d.mono,
+                        d.info.sample_rate,
+                    ))
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(e) => Err(e.to_string()),
+                }
+            })
+            .await;
+        return match transcoded {
+            Ok(wav_bytes) => audio_stream::stream_audio_bytes(
+                wav_bytes.as_slice(),
+                "audio/wav",
+                range_str.as_deref(),
+            ),
+            Err(_) => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported audio format").into_response()
+            }
+        };
     }
 
-    let capped = total.min(64 * 1024 * 1024) as usize;
-    let mut buf = vec![0u8; capped];
-    if file.read_exact(&mut buf).is_err() {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "read failed").into_response();
-    }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, buf.len().to_string())
-        .body(axum::body::Body::from(buf))
-        .unwrap()
+    let mime = audio_stream::audio_mime_for_path(&preview.file_path);
+    audio_stream::stream_audio_file(&preview.file_path, mime, range_str.as_deref()).await
 }
 
 async fn post_roots_scan(
@@ -493,9 +515,15 @@ async fn post_root_online(
     AxumPath(root_id): AxumPath<String>,
     Json(body): Json<OnlineBody>,
 ) -> impl IntoResponse {
-    let broker = state.broker.lock().unwrap();
-    match broker.set_root_online(&root_id, body.online) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+    let res = {
+        let broker = state.broker.lock().unwrap();
+        broker.set_root_online(&root_id, body.online)
+    };
+    match res {
+        Ok(()) => {
+            sync_live_watch_roots(&state);
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => map_err(e).into_response(),
     }
 }
@@ -504,9 +532,15 @@ async fn post_root_remove(
     State(state): State<Arc<AppState>>,
     AxumPath(root_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let broker = state.broker.lock().unwrap();
-    match broker.remove_root(&root_id) {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+    let res = {
+        let broker = state.broker.lock().unwrap();
+        broker.remove_root(&root_id)
+    };
+    match res {
+        Ok(()) => {
+            sync_live_watch_roots(&state);
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => map_err(e).into_response(),
     }
 }
@@ -515,31 +549,39 @@ async fn post_root_enroll(
     State(state): State<Arc<AppState>>,
     Json(body): Json<EnrollRootBody>,
 ) -> Response {
+    let state_for_bg = Arc::clone(&state);
     let res = tokio::task::spawn_blocking(move || {
-        let broker = state.broker.lock().unwrap();
-        let path = PathBuf::from(&body.mount_path);
-        let probe = watch::OsVolumeProbe;
-        let token = match watch::VolumeProbe::probe_volume(&probe, &path) {
-            watch::VolumeState::Online { volume_token } => volume_token,
-            watch::VolumeState::PermissionDenied(reason) => {
-                return Err(BrokerError::Invalid(format!(
-                    "Permission denied for folder: {reason}"
-                )));
-            }
-            watch::VolumeState::Offline => {
-                return Err(BrokerError::Invalid(
-                    "Folder not found or not readable on this computer".into(),
-                ));
-            }
-        };
-        let case_sensitive = !cfg!(any(target_os = "windows", target_os = "macos"));
-        broker.catalog().enroll_root(
-            &body.id,
-            &body.label,
-            body.mount_path.as_bytes(),
-            &token,
-            case_sensitive,
-        )?;
+        {
+            let broker = state_for_bg.broker.lock().unwrap();
+            let path = PathBuf::from(&body.mount_path);
+            let probe = watch::OsVolumeProbe;
+            let token = match watch::VolumeProbe::probe_volume(&probe, &path) {
+                watch::VolumeState::Online { volume_token } => volume_token,
+                watch::VolumeState::PermissionDenied(reason) => {
+                    return Err(BrokerError::Invalid(format!(
+                        "Permission denied for folder: {reason}"
+                    )));
+                }
+                watch::VolumeState::Offline => {
+                    return Err(BrokerError::Invalid(
+                        "Folder not found or not readable on this computer".into(),
+                    ));
+                }
+            };
+            let case_sensitive = !cfg!(any(target_os = "windows", target_os = "macos"));
+            broker.catalog().enroll_root(
+                &body.id,
+                &body.label,
+                body.mount_path.as_bytes(),
+                &token,
+                case_sensitive,
+            )?;
+        }
+        // Attach the live watcher BEFORE the initial scan so files created
+        // during the crawl are buffered by FolderWatcher and replayed as
+        // settled dirty events right after enrollment.
+        sync_live_watch_roots(&state_for_bg);
+        let broker = state_for_bg.broker.lock().unwrap();
         let report = broker.scan_root(&body.id)?;
         Ok::<_, BrokerError>(report)
     })
@@ -861,34 +903,42 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         .clone()
         .or_else(|| cfg.db_path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
     let config = Arc::new(ConfigStore::open(effective_data_dir.as_deref()));
-    let events = EventBus::new();
+    let events = Arc::new(EventBus::new());
     let ui_sync = UiSyncManager::new(
         effective_data_dir.clone(),
         cfg.static_dir.clone(),
         cfg.is_sync_host,
         Arc::clone(&config),
-        events.clone(),
+        (*events).clone(),
     );
     let updater = UpdateManager::new(
         effective_data_dir,
         cfg.is_sync_host,
         Arc::clone(&config),
-        events.clone(),
+        (*events).clone(),
     );
     if let Some(ref hook) = cfg.shutdown_hook {
         updater.set_shutdown_hook(Arc::clone(hook));
     }
-    if cfg.start_background_tasks {
+    let broker_arc = Arc::new(Mutex::new(broker));
+    let live_watch = if cfg.start_background_tasks {
         ui_sync.spawn_watcher();
         updater.spawn_background_checker();
-    }
+        let lw = LiveWatchManager::start(Arc::clone(&broker_arc), Arc::clone(&events));
+        Some(lw)
+    } else {
+        None
+    };
 
     let state = Arc::new(AppState {
-        broker: Mutex::new(broker),
+        broker: broker_arc,
         events,
         ui_sync,
         updater,
+        live_watch,
+        transcode_cache: Arc::new(audio_stream::TranscodeCache::new(8)),
     });
+    sync_live_watch_roots(&state);
 
     let api = Router::new()
         .route("/api/v1/status", get(get_status))
@@ -914,19 +964,59 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         .route("/api/v1/roots/{root_id}/remove", post(post_root_remove))
         .route("/api/v1/indexing/pause", post(post_indexing_pause));
 
+    let allow_lan_origins = cfg.bind_addr != [127, 0, 0, 1];
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _req| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            is_allowed_cors_origin(s, allow_lan_origins)
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any);
+
     let app = if cfg.static_dir.is_some() {
         api.fallback(get(serve_ui_fallback))
     } else {
         api
     }
     .with_state(state)
-    .layer(
-        CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any),
-    );
+    .layer(cors);
     Ok(app)
+}
+
+fn is_allowed_cors_origin(origin: &str, allow_lan: bool) -> bool {
+    if matches!(
+        origin,
+        "tauri://localhost" | "https://tauri.localhost" | "http://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = if let Some(bracketed) = rest.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        rest.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if allow_lan {
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            let octets = ip.octets();
+            let is_rfc1918 = octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168);
+            let is_cgnat_tailscale = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            return is_rfc1918 || is_cgnat_tailscale || ip.is_loopback();
+        }
+    }
+    false
 }
 
 pub async fn bind_listener(cfg: &ServiceConfig) -> std::io::Result<tokio::net::TcpListener> {

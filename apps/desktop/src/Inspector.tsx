@@ -174,6 +174,49 @@ export function Inspector() {
               </div>
             ))}
         </dl>
+        {item.audio?.acoustic_tags && item.audio.acoustic_tags.length > 0 && (
+          <section>
+            <div className="group">Sound character</div>
+            <div className="tag-row">
+              {item.audio.acoustic_tags.map((tag) => (
+                <span key={tag} className="tag-pill">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          </section>
+        )}
+        {Array.isArray(meta.palette) && meta.palette.length > 0 && (
+          <section>
+            <div className="group">Color palette</div>
+            <div className="swatch-row">
+              {(meta.palette as string[]).slice(0, 5).map((hex) => (
+                <span key={hex} className="swatch-pill" title={hex}>
+                  <i style={{ background: hex }} />
+                  {hex}
+                </span>
+              ))}
+            </div>
+          </section>
+        )}
+        {Array.isArray(meta.layers) && meta.layers.length > 0 && (
+          <section>
+            <div className="group">Layers ({meta.layers.length})</div>
+            <div className="tag-row">
+              {(meta.layers as { name: string; visible?: boolean }[])
+                .slice(0, 12)
+                .map((l, idx) => (
+                  <span
+                    key={idx}
+                    className="tag-pill"
+                    style={{ opacity: l.visible === false ? 0.45 : 1 }}
+                  >
+                    {l.name}
+                  </span>
+                ))}
+            </div>
+          </section>
+        )}
         {item.why?.map((reason) => (
           <small key={reason}>{reason} </small>
         ))}

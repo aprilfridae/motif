@@ -10,3 +10,4 @@ thiserror = "2"
 rustfft = "6"
 hound = "3.5"
 unicode-normalization = "0.1"
+symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }

@@ -4,6 +4,7 @@
 
 pub mod demo;
 pub mod indexer;
+pub mod media_readers;
 pub mod service;
 
 pub use demo::seed_north_fixture;

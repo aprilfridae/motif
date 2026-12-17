@@ -48,6 +48,19 @@ impl Catalog {
             }
         }
         tx.execute_batch(include_str!("../migrations/001.sql"))?;
+        // Idempotent migration for existing databases upgrading to audio_intel v2
+        let has_semantic_vec: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audio_features') WHERE name='semantic_vec')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_semantic_vec {
+            tx.execute_batch(
+                "ALTER TABLE audio_features ADD COLUMN semantic_vec BLOB;
+                 ALTER TABLE audio_features ADD COLUMN descriptors_json TEXT NOT NULL DEFAULT '{}';
+                 ALTER TABLE audio_features ADD COLUMN recipe_version TEXT NOT NULL DEFAULT 'dsp.v1';",
+            )?;
+        }
         tx.commit()?;
         Ok(db)
     }

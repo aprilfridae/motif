@@ -3,13 +3,18 @@
 use crate::indexer::{decode_timbre_bytes, index_root_full, IndexSummary};
 use crate::{BrokerError, Result};
 use catalog::{Catalog, EdgeInput, ManualDecision, RootId};
-use query::{fuse_routes, parse_query, top_k_similar, RankedHit, RouteInput, DIMENSIONS};
+use query::{
+    decode_semantic_bytes, fuse_routes, is_supported_audio_ext, parse_query,
+    parse_semantic_audio_query, score_audio_semantic, top_k_similar, AcousticProfile, AcousticTag,
+    RankedHit, RouteInput, DIMENSIONS, SEMANTIC_DIM,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use watch::{OsVolumeProbe, ScanPolicy, VolumeProbe};
 
@@ -61,6 +66,8 @@ pub struct AudioMetaDto {
     pub loudness_lufs: Option<f64>,
     pub peaks_64: Vec<f32>,
     pub peaks_200: Vec<f32>,
+    #[serde(default)]
+    pub acoustic_tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,9 +264,85 @@ pub struct PreviewAudio {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheStamp {
+    data_version: i64,
+    write_epoch: u64,
+    total_changes: i64,
+    af_count: i64,
+    af_max_rowid: i64,
+    live_loc_count: i64,
+}
+
+struct CachedAudioRow {
+    revision_id: String,
+    root_id: String,
+    kind: String,
+    ext: String,
+    neg_hay: String,
+    af_bpm: Option<f64>,
+    effective_bpm: Option<f64>,
+    af_key: Option<String>,
+    canonical_key: Option<String>,
+    semantic_vec: [f32; SEMANTIC_DIM],
+    profile: AcousticProfile,
+    tags_lower: Vec<String>,
+    top_acoustic_tags: Vec<String>,
+}
+
+struct SemanticAudioCache {
+    stamp: CacheStamp,
+    rows: Vec<CachedAudioRow>,
+    by_rev: HashMap<String, usize>,
+}
+
+struct LocationSearchRow {
+    head_rev: String,
+    root_id: String,
+    search_key_lower: String,
+}
+
+struct LocationIndexCache {
+    stamp: (i64, u64, i64),
+    rows: Vec<LocationSearchRow>,
+    has_rich_segments: bool,
+    has_edges: bool,
+}
+
+#[derive(Deserialize)]
+struct PeaksJson {
+    #[serde(default)]
+    bars_64: Vec<f32>,
+    #[serde(default)]
+    bars_200: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct TagsOnlyJson {
+    #[serde(default)]
+    tags: Vec<AcousticTag>,
+}
+
+fn extract_top_acoustic_tags(tags: &[AcousticTag]) -> Vec<String> {
+    let mut filtered: Vec<(&str, f32)> = tags
+        .iter()
+        .filter(|t| t.score >= 0.45)
+        .map(|t| (t.label.as_str(), t.score))
+        .collect();
+    filtered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    filtered
+        .into_iter()
+        .take(6)
+        .map(|(l, _)| l.to_string())
+        .collect()
+}
+
 pub struct Broker {
     catalog: Catalog,
     paused: AtomicBool,
+    write_epoch: AtomicU64,
+    semantic_cache: Mutex<Option<SemanticAudioCache>>,
+    location_cache: Mutex<Option<LocationIndexCache>>,
 }
 
 impl Broker {
@@ -267,6 +350,9 @@ impl Broker {
         Ok(Self {
             catalog: Catalog::open(db_path)?,
             paused: AtomicBool::new(false),
+            write_epoch: AtomicU64::new(0),
+            semantic_cache: Mutex::new(None),
+            location_cache: Mutex::new(None),
         })
     }
 
@@ -274,7 +360,210 @@ impl Broker {
         Ok(Self {
             catalog: Catalog::open_in_memory()?,
             paused: AtomicBool::new(false),
+            write_epoch: AtomicU64::new(0),
+            semantic_cache: Mutex::new(None),
+            location_cache: Mutex::new(None),
         })
+    }
+
+    fn bump_write_epoch(&self) {
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn current_cache_stamp(&self) -> Result<CacheStamp> {
+        let conn = self.catalog.conn();
+        let data_version: i64 = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        let (total_changes, af_count, af_max_rowid, live_loc_count): (i64, i64, i64, i64) = conn
+            .prepare_cached(
+                "SELECT total_changes(),
+                        (SELECT count(*) FROM audio_features),
+                        COALESCE((SELECT max(rowid) FROM audio_features), 0),
+                        (SELECT count(*) FROM location WHERE live = 1)",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(CacheStamp {
+            data_version,
+            write_epoch: self.write_epoch.load(Ordering::Acquire),
+            total_changes,
+            af_count,
+            af_max_rowid,
+            live_loc_count,
+        })
+    }
+
+    fn load_semantic_cache(&self, stamp: CacheStamp) -> Result<SemanticAudioCache> {
+        let mut stmt = self.catalog.conn().prepare_cached(
+            "SELECT h.id, l.root_id, af.semantic_vec, af.descriptors_json, af.bpm, af.musical_key,
+                    l.relpath, l.kind, l.ext, h.metadata_json
+             FROM location l
+             JOIN revision h ON h.id = l.head_rev
+             JOIN audio_features af ON af.digest = h.digest
+             WHERE l.live = 1
+               AND af.semantic_vec IS NOT NULL",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })?;
+
+        let mut rows = Vec::new();
+        let mut by_rev = HashMap::new();
+        for item in iter.flatten() {
+            let (
+                rev,
+                root_id,
+                vec_bytes,
+                desc_json,
+                af_bpm,
+                af_key,
+                relpath_bytes,
+                kind,
+                ext,
+                metadata_json,
+            ) = item;
+            let Ok(profile) = serde_json::from_str::<AcousticProfile>(&desc_json) else {
+                continue;
+            };
+            let rel_str = String::from_utf8_lossy(&relpath_bytes);
+            let display_name = Path::new(rel_str.as_ref())
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel_str.as_ref().to_string());
+            let neg_hay = format!("{} {}", display_name, rel_str).to_ascii_lowercase();
+
+            let (effective_bpm, canonical_key) = if af_bpm.is_some() && af_key.is_some() {
+                (af_bpm, af_key.as_deref().map(normalize_musical_key))
+            } else if metadata_json.len() > 2 {
+                let meta: Value = serde_json::from_str(&metadata_json).unwrap_or(Value::Null);
+                let eff_bpm = af_bpm.or_else(|| meta.get("bpm").and_then(|v| v.as_f64()));
+                let canon_key = af_key
+                    .as_deref()
+                    .or_else(|| meta.get("musical_key").and_then(|v| v.as_str()))
+                    .map(normalize_musical_key);
+                (eff_bpm, canon_key)
+            } else {
+                (af_bpm, af_key.as_deref().map(normalize_musical_key))
+            };
+
+            let semantic_vec = decode_semantic_bytes(&vec_bytes);
+            let tags_lower: Vec<String> = profile
+                .tags
+                .iter()
+                .map(|t| t.label.to_ascii_lowercase())
+                .collect();
+            let top_acoustic_tags = extract_top_acoustic_tags(&profile.tags);
+
+            let idx = rows.len();
+            by_rev.insert(rev.clone(), idx);
+            rows.push(CachedAudioRow {
+                revision_id: rev,
+                root_id,
+                kind,
+                ext,
+                neg_hay,
+                af_bpm,
+                effective_bpm,
+                af_key,
+                canonical_key,
+                semantic_vec,
+                profile,
+                tags_lower,
+                top_acoustic_tags,
+            });
+        }
+
+        Ok(SemanticAudioCache {
+            stamp,
+            rows,
+            by_rev,
+        })
+    }
+
+    fn ensure_semantic_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<SemanticAudioCache>>> {
+        let stamp = self.current_cache_stamp()?;
+        let mut guard = self
+            .semantic_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_refresh = guard.as_ref().map(|c| c.stamp != stamp).unwrap_or(true);
+        if needs_refresh {
+            *guard = Some(self.load_semantic_cache(stamp)?);
+        }
+        Ok(guard)
+    }
+
+    fn ensure_location_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<LocationIndexCache>>> {
+        let conn = self.catalog.conn();
+        let data_version: i64 = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        let total_changes: i64 = conn
+            .prepare_cached("SELECT total_changes()")?
+            .query_row([], |r| r.get(0))?;
+        let stamp = (
+            data_version,
+            self.write_epoch.load(Ordering::Acquire),
+            total_changes,
+        );
+        let mut guard = self
+            .location_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_refresh = guard.as_ref().map(|c| c.stamp != stamp).unwrap_or(true);
+        if needs_refresh {
+            let mut stmt = conn.prepare_cached(
+                "SELECT l.head_rev, l.root_id, l.search_key
+                 FROM location l
+                 WHERE l.live = 1 AND l.head_rev IS NOT NULL
+                 ORDER BY l.relpath",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for (head_rev, root_id, skey) in iter.flatten() {
+                rows.push(LocationSearchRow {
+                    head_rev,
+                    root_id,
+                    search_key_lower: skey.to_ascii_lowercase(),
+                });
+            }
+            let has_rich_segments: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM segment WHERE kind NOT IN ('name', 'acoustic') LIMIT 1)",
+                )?
+                .query_row([], |r| r.get(0))?;
+            let has_edges: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM edge LIMIT 1)")?
+                .query_row([], |r| r.get(0))?;
+            *guard = Some(LocationIndexCache {
+                stamp,
+                rows,
+                has_rich_segments,
+                has_edges,
+            });
+        }
+        Ok(guard)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -305,7 +594,9 @@ impl Broker {
     pub fn scan_root(&self, root_id: &str) -> Result<IndexSummary> {
         let probe = OsVolumeProbe;
         let policy = ScanPolicy::default();
-        index_root_full(&self.catalog, root_id, &probe, &policy)
+        let res = index_root_full(&self.catalog, root_id, &probe, &policy);
+        self.bump_write_epoch();
+        res
     }
 
     pub fn scan_root_with_probe(
@@ -314,16 +605,20 @@ impl Broker {
         probe: &dyn VolumeProbe,
     ) -> Result<IndexSummary> {
         let policy = ScanPolicy::default();
-        index_root_full(&self.catalog, root_id, probe, &policy)
+        let res = index_root_full(&self.catalog, root_id, probe, &policy);
+        self.bump_write_epoch();
+        res
     }
 
     pub fn set_root_online(&self, root_id: &str, online: bool) -> Result<()> {
         self.catalog.set_root_online(root_id, online)?;
+        self.bump_write_epoch();
         Ok(())
     }
 
     pub fn remove_root(&self, root_id: &str) -> Result<()> {
         self.catalog.remove_root(root_id)?;
+        self.bump_write_epoch();
         Ok(())
     }
 
@@ -563,16 +858,55 @@ impl Broker {
         let mut excerpt_by_rev: HashMap<String, String> = HashMap::new();
         let mut ordered_revs: Vec<String> = Vec::new();
 
-        // Natural-language query understanding:
-        // Recognize conversational phrases like "oh the song where I went midnight" or simply "song".
+        // Natural-language & Semantic Acoustic query understanding:
+        // Recognize both conversational phrases ("oh the song where I went midnight")
+        // AND acoustic sound queries ("distorted bass", "punchy kick", "warm dark pad", "140 bpm").
+        let sem_q = parse_semantic_audio_query(&params.q);
         let nl = analyze_natural_query(&parsed.terms);
         let effective_terms: Vec<String> = if nl.content_terms.is_empty() {
             parsed.terms.clone()
         } else {
             nl.content_terms.clone()
         };
-        let pure_intent_query =
-            parsed.exact_phrases.is_empty() && nl.intent_kind.is_some() && nl.content_terms.is_empty();
+        let pure_intent_query = parsed.exact_phrases.is_empty()
+            && !sem_q.has_signal()
+            && nl.intent_kind.is_some()
+            && nl.content_terms.is_empty();
+
+        // Structured filters are computed early so semantic candidates can be
+        // pre-filtered before truncating to the top semantic hits.
+        let bpm_min = params.bpm_min.or_else(|| parsed.bpm.map(|b| b.min));
+        let bpm_max = params.bpm_max.or_else(|| parsed.bpm.map(|b| b.max));
+        let key_filter = params
+            .key
+            .clone()
+            .filter(|k| !k.is_empty())
+            .or_else(|| parsed.key.clone());
+        let kind_filter = params
+            .kind
+            .clone()
+            .filter(|k| !k.is_empty() && k != "all" && k != "library")
+            .or_else(|| {
+                if pure_intent_query {
+                    nl.intent_kind.clone()
+                } else {
+                    None
+                }
+            });
+
+        let allowed_set: HashSet<&str> = allowed.iter().map(|s| s.as_str()).collect();
+        let allowed_json = serde_json::to_string(&allowed)?;
+        let negated_lower: Vec<String> = parsed
+            .negated_terms
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let key_filter_norm = key_filter.as_deref().map(normalize_musical_key);
+
+        let loc_cache_guard = self.ensure_location_cache()?;
+        let loc_cache = loc_cache_guard.as_ref().expect("location cache initialized");
+        let mut sem_cache_guard: Option<std::sync::MutexGuard<'_, Option<SemanticAudioCache>>> =
+            None;
 
         let has_text = !parsed.exact_phrases.is_empty() || !parsed.terms.is_empty();
         if has_text && !pure_intent_query {
@@ -616,7 +950,7 @@ impl Broker {
             let mut term_hit_counts: HashMap<String, usize> = HashMap::new();
             for phrase in &parsed.exact_phrases {
                 for hit in self.catalog.fts_search(phrase, &allowed, 100)? {
-                    if hit.locator.as_deref() != Some("path") {
+                    if grant.allow_excerpts && hit.locator.as_deref() != Some("path") {
                         if let Some(ref snip) = hit.summary {
                             excerpt_by_rev
                                 .entry(hit.revision_id.clone())
@@ -636,14 +970,22 @@ impl Broker {
                         .push(format!("phrase:{phrase}"));
                 }
             }
+            let has_rich_segments = loc_cache.has_rich_segments;
             for term in &effective_terms {
                 let mut seen_for_term: HashSet<String> = HashSet::new();
                 // Exact FTS5 token + prefix match (`term*`)
                 for hit in self.catalog.fts_search(term, &allowed, 100)? {
+                    // Avoid double-counting acoustic descriptor segments when semantic_audio Route 3 is active
+                    if sem_q.has_signal()
+                        && !parsed.is_literal_id
+                        && hit.locator.as_deref() == Some("descriptors")
+                    {
+                        continue;
+                    }
                     if seen_for_term.insert(hit.revision_id.clone()) {
                         *term_hit_counts.entry(hit.revision_id.clone()).or_default() += 1;
                     }
-                    if hit.locator.as_deref() != Some("path") {
+                    if grant.allow_excerpts && hit.locator.as_deref() != Some("path") {
                         if let Some(ref snip) = hit.summary {
                             excerpt_by_rev
                                 .entry(hit.revision_id.clone())
@@ -662,74 +1004,107 @@ impl Broker {
                         .or_default()
                         .push(format!("match:{term}"));
                 }
-                // Substring filename + path + lyric/segment fallback
-                let pattern = format!("%{}%", term.to_ascii_lowercase());
-                let mut stmt = self.catalog.conn().prepare(
-                    "SELECT h.id FROM location l
-                     JOIN head h ON h.loc = l.id
-                     WHERE l.live = 1
-                       AND l.root_id IN (SELECT value FROM json_each(?1))
-                       AND lower(l.search_key) LIKE ?2
-                     ORDER BY l.relpath LIMIT 100",
-                )?;
-                let rows =
-                    stmt.query_map(params![serde_json::to_string(&allowed)?, pattern], |r| {
-                        r.get::<_, String>(0)
-                    })?;
-                for rev in rows.flatten() {
-                    if seen_for_term.insert(rev.clone()) {
-                        *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                // Substring filename + path fallback (in-memory scan when no SQL LIKE wildcards)
+                let term_lower = term.to_ascii_lowercase();
+                if !term_lower.contains('_') && !term_lower.contains('%') {
+                    let mut matched = 0usize;
+                    for row in &loc_cache.rows {
+                        if !allowed_set.contains(row.root_id.as_str()) {
+                            continue;
+                        }
+                        if row.search_key_lower.contains(term_lower.as_str()) {
+                            let rev = row.head_rev.clone();
+                            if seen_for_term.insert(rev.clone()) {
+                                *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                            }
+                            fts_hits.push(RankedHit {
+                                revision_id: rev.clone(),
+                                segment_id: None,
+                                locator: None,
+                                score: 0.45,
+                                reason: format!("name:{term}"),
+                            });
+                            reasons_by_rev
+                                .entry(rev)
+                                .or_default()
+                                .push(format!("name:{term}"));
+                            matched += 1;
+                            if matched >= 100 {
+                                break;
+                            }
+                        }
                     }
-                    fts_hits.push(RankedHit {
-                        revision_id: rev.clone(),
-                        segment_id: None,
-                        locator: None,
-                        score: 0.45,
-                        reason: format!("name:{term}"),
-                    });
-                    reasons_by_rev
-                        .entry(rev)
-                        .or_default()
-                        .push(format!("name:{term}"));
+                } else {
+                    let pattern = format!("%{term_lower}%");
+                    let mut stmt = self.catalog.conn().prepare_cached(
+                        "SELECT l.head_rev FROM location l
+                         WHERE l.live = 1
+                           AND l.head_rev IS NOT NULL
+                           AND l.root_id IN (SELECT value FROM json_each(?1))
+                           AND lower(l.search_key) LIKE ?2
+                         ORDER BY l.relpath LIMIT 100",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![&allowed_json, &pattern], |r| r.get::<_, String>(0))?;
+                    for rev in rows.flatten() {
+                        if seen_for_term.insert(rev.clone()) {
+                            *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                        }
+                        fts_hits.push(RankedHit {
+                            revision_id: rev.clone(),
+                            segment_id: None,
+                            locator: None,
+                            score: 0.45,
+                            reason: format!("name:{term}"),
+                        });
+                        reasons_by_rev
+                            .entry(rev)
+                            .or_default()
+                            .push(format!("name:{term}"));
+                    }
                 }
                 // Substring search inside segment text (lyrics, audio tags, document paragraphs)
-                let mut seg_stmt = self.catalog.conn().prepare(
-                    "SELECT s.rev, s.kind, s.summary FROM segment s
-                     JOIN live_head h ON h.id = s.rev
-                     JOIN location l ON l.id = h.loc
-                     WHERE l.root_id IN (SELECT value FROM json_each(?1))
-                       AND s.kind != 'name'
-                       AND lower(s.summary) LIKE ?2
-                     LIMIT 60",
-                )?;
-                let seg_rows = seg_stmt.query_map(
-                    params![serde_json::to_string(&allowed)?, pattern],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    },
-                )?;
-                for (rev, seg_kind, summary) in seg_rows.flatten() {
-                    if seen_for_term.insert(rev.clone()) {
-                        *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                if has_rich_segments {
+                    let pattern = format!("%{term_lower}%");
+                    let mut seg_stmt = self.catalog.conn().prepare_cached(
+                        "SELECT s.rev, s.kind, s.summary FROM segment s
+                         JOIN location l ON l.head_rev = s.rev AND l.live = 1
+                         WHERE l.root_id IN (SELECT value FROM json_each(?1))
+                           AND s.kind NOT IN ('name', 'acoustic')
+                           AND lower(s.summary) LIKE ?2
+                         LIMIT 60",
+                    )?;
+                    let seg_rows = seg_stmt.query_map(
+                        params![&allowed_json, &pattern],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )?;
+                    for (rev, seg_kind, summary) in seg_rows.flatten() {
+                        if seen_for_term.insert(rev.clone()) {
+                            *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                        }
+                        if grant.allow_excerpts {
+                            excerpt_by_rev
+                                .entry(rev.clone())
+                                .or_insert_with(|| summary.chars().take(180).collect());
+                        }
+                        fts_hits.push(RankedHit {
+                            revision_id: rev.clone(),
+                            segment_id: None,
+                            locator: None,
+                            score: 0.65,
+                            reason: format!("{seg_kind}:{term}"),
+                        });
+                        reasons_by_rev
+                            .entry(rev)
+                            .or_default()
+                            .push(format!("{seg_kind}:{term}"));
                     }
-                    excerpt_by_rev
-                        .entry(rev.clone())
-                        .or_insert_with(|| summary.chars().take(180).collect());
-                    fts_hits.push(RankedHit {
-                        revision_id: rev.clone(),
-                        segment_id: None,
-                        locator: None,
-                        score: 0.65,
-                        reason: format!("{seg_kind}:{term}"),
-                    });
-                    reasons_by_rev
-                        .entry(rev)
-                        .or_default()
-                        .push(format!("{seg_kind}:{term}"));
                 }
             }
 
@@ -740,17 +1115,156 @@ impl Broker {
                     h.score += (count as f64) * 1.5;
                 }
             }
+            // Routes are fused by rank, so the boosted scores must actually be sorted.
+            fts_hits.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.revision_id.cmp(&b.revision_id))
+            });
 
-            // Route 3: Typo-tolerant fuzzy fallback across live names & segments when lexical hits are sparse
-            if fts_hits.len() < 8 && !effective_terms.is_empty() {
+            // Route 3: Semantic Acoustic Audio Search (in-memory zero-JSON cache!)
+            // Works even when filenames are opaque (e.g. `TRACK_042.mp3`) and have zero tags.
+            // Never fire semantic expansion on exact literal filenames/IDs (e.g. `Hat_crisp_02_copy.wav`).
+            if sem_q.has_signal() && !parsed.is_literal_id {
+                let guard = self.ensure_semantic_cache()?;
+                if let Some(cache) = guard.as_ref() {
+                    let mut scored: Vec<(f32, usize, Vec<String>)> = Vec::new();
+                    for (idx, row) in cache.rows.iter().enumerate() {
+                        if !allowed_set.contains(row.root_id.as_str()) {
+                            continue;
+                        }
+                        // Apply kind/ext eligibility BEFORE scoring and truncating to top 100.
+                        if let Some(ref kf) = kind_filter {
+                            let matches_kind = row.kind == *kf
+                                || (kf == "audio" && row.ext.eq_ignore_ascii_case("flp"));
+                            if !matches_kind {
+                                continue;
+                            }
+                        }
+                        if !parsed.kinds.is_empty()
+                            && !parsed.kinds.iter().any(|k| k == &row.kind)
+                        {
+                            continue;
+                        }
+                        if !parsed.extensions.is_empty()
+                            && !parsed
+                                .extensions
+                                .iter()
+                                .any(|e| e.eq_ignore_ascii_case(&row.ext))
+                        {
+                            continue;
+                        }
+                        if !negated_lower.is_empty()
+                            && negated_lower.iter().any(|neg| row.neg_hay.contains(neg.as_str()))
+                        {
+                            continue;
+                        }
+                        // Apply BPM/key eligibility BEFORE scoring and truncating to top 100.
+                        if bpm_min.is_some() || bpm_max.is_some() {
+                            let Some(b) = row.effective_bpm else {
+                                continue;
+                            };
+                            if let Some(lo) = bpm_min {
+                                if (b as f32) < lo {
+                                    continue;
+                                }
+                            }
+                            if let Some(hi) = bpm_max {
+                                if (b as f32) > hi {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ref kf_norm) = key_filter_norm {
+                            if row.canonical_key.as_deref() != Some(kf_norm.as_str()) {
+                                continue;
+                            }
+                        }
+                        // Negated terms also exclude semantic candidates whose acoustic tags violate them.
+                        if !negated_lower.is_empty()
+                            && negated_lower.iter().any(|neg| {
+                                row.tags_lower
+                                    .iter()
+                                    .any(|t| t.contains(neg.as_str()))
+                            })
+                        {
+                            continue;
+                        }
+                        if let Some(m) = score_audio_semantic(
+                            &sem_q,
+                            &row.profile,
+                            &row.semantic_vec,
+                            &row.profile.tags,
+                            row.af_bpm,
+                            row.af_key.as_deref(),
+                        ) {
+                            scored.push((m.score, idx, m.reasons));
+                        }
+                    }
+
+                    if !scored.is_empty() {
+                        let cmp = |a: &(f32, usize, Vec<String>),
+                                   b: &(f32, usize, Vec<String>)| {
+                            b.0.partial_cmp(&a.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| {
+                                    cache.rows[a.1]
+                                        .revision_id
+                                        .cmp(&cache.rows[b.1].revision_id)
+                                })
+                        };
+                        if scored.len() > 100 {
+                            scored.select_nth_unstable_by(100, cmp);
+                            scored.truncate(100);
+                        }
+                        scored.sort_by(cmp);
+
+                        let mut sem_hits: Vec<RankedHit> = Vec::with_capacity(scored.len());
+                        for (score, idx, reasons) in scored {
+                            let rev = cache.rows[idx].revision_id.clone();
+                            let first_reason = reasons
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "acoustic".into());
+                            reasons_by_rev
+                                .entry(rev.clone())
+                                .or_default()
+                                .extend(reasons);
+                            sem_hits.push(RankedHit {
+                                revision_id: rev,
+                                segment_id: None,
+                                locator: None,
+                                score: score as f64,
+                                reason: first_reason,
+                            });
+                        }
+                        let sem_weight = if sem_q.residual_text.trim().is_empty() {
+                            1.85
+                        } else {
+                            0.55
+                        };
+                        routes.push(RouteInput {
+                            name: "semantic_audio".into(),
+                            weight: sem_weight,
+                            hits: sem_hits,
+                        });
+                    }
+                }
+                sem_cache_guard = Some(guard);
+            }
+
+            // Route 4: Typo-tolerant fuzzy fallback across live names & segments when lexical hits are sparse
+            if fts_hits.len() < 8 && !effective_terms.is_empty() && !sem_q.has_signal() {
                 let mut fuzzy_hits = Vec::new();
-                let mut cand_stmt = self.catalog.conn().prepare(
-                    "SELECT h.id, l.search_key, l.kind, l.ext FROM live_head h
-                     JOIN location l ON l.id = h.loc
-                     WHERE l.root_id IN (SELECT value FROM json_each(?1))
+                let mut cand_stmt = self.catalog.conn().prepare_cached(
+                    "SELECT h.id, l.search_key, l.kind, l.ext FROM location l
+                     JOIN revision h ON h.id = l.head_rev
+                     WHERE l.live = 1
+                       AND l.root_id IN (SELECT value FROM json_each(?1))
                      ORDER BY h.mtime_ns DESC LIMIT 600",
                 )?;
-                let cands = cand_stmt.query_map([serde_json::to_string(&allowed)?], |r| {
+                let cands = cand_stmt.query_map([&allowed_json], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -806,16 +1320,15 @@ impl Broker {
         } else {
             // Browse all live heads in authorized roots, most recently modified first
             // (also handles pure media-intent queries like "song", "my beats", "3d models"!)
-            let mut stmt = self.catalog.conn().prepare(
-                "SELECT h.id FROM live_head h
-                 JOIN location l ON l.id = h.loc
-                 WHERE l.root_id IN (SELECT value FROM json_each(?1))
+            let mut stmt = self.catalog.conn().prepare_cached(
+                "SELECT h.id FROM location l
+                 JOIN revision h ON h.id = l.head_rev
+                 WHERE l.live = 1
+                   AND l.root_id IN (SELECT value FROM json_each(?1))
                  ORDER BY h.mtime_ns DESC, l.relpath ASC
                  LIMIT 500",
             )?;
-            let rows = stmt.query_map([serde_json::to_string(&allowed)?], |r| {
-                r.get::<_, String>(0)
-            })?;
+            let rows = stmt.query_map([&allowed_json], |r| r.get::<_, String>(0))?;
             for rev in rows.flatten() {
                 if let Some(ref label) = nl.intent_label {
                     reasons_by_rev
@@ -828,29 +1341,20 @@ impl Broker {
         }
 
         // Hydrate items and apply structured filters (kind, ext, negated terms, BPM, key)
-        let bpm_min = params.bpm_min.or_else(|| parsed.bpm.map(|b| b.min));
-        let bpm_max = params.bpm_max.or_else(|| parsed.bpm.map(|b| b.max));
-        let key_filter = params
-            .key
-            .clone()
-            .filter(|k| !k.is_empty())
-            .or_else(|| parsed.key.clone());
-        let kind_filter = params
-            .kind
-            .clone()
-            .filter(|k| !k.is_empty() && k != "all" && k != "library")
-            .or_else(|| {
-                if pure_intent_query {
-                    nl.intent_kind.clone()
-                } else {
-                    None
-                }
-            });
-
+        let has_edges = loc_cache.has_edges;
+        let cache_ref = sem_cache_guard.as_ref().and_then(|g| g.as_ref());
         let mut excluded_unknown_bpm = 0usize;
         let mut filtered: Vec<SearchItemDto> = Vec::new();
         for rev_id in ordered_revs {
-            let Some(mut item) = self.hydrate_item(&rev_id, grant, &allowed)? else {
+            let Some(mut item) = self.hydrate_item_inner(
+                &rev_id,
+                grant,
+                &allowed,
+                &allowed_set,
+                has_edges,
+                cache_ref,
+            )?
+            else {
                 continue;
             };
             if let Some(reasons) = reasons_by_rev.get(&rev_id) {
@@ -862,8 +1366,12 @@ impl Broker {
                 }
                 item.why = uniq;
             }
-            if let Some(excerpt) = excerpt_by_rev.get(&rev_id) {
-                item.matched_excerpt = Some(excerpt.clone());
+            if grant.allow_excerpts {
+                if let Some(excerpt) = excerpt_by_rev.get(&rev_id) {
+                    item.matched_excerpt = Some(excerpt.clone());
+                }
+            } else {
+                item.matched_excerpt = None;
             }
 
             // Kind filter
@@ -886,13 +1394,11 @@ impl Broker {
                 continue;
             }
             // Negated terms
-            let hay = format!("{} {}", item.display_name, item.relpath).to_ascii_lowercase();
-            if parsed
-                .negated_terms
-                .iter()
-                .any(|neg| hay.contains(&neg.to_ascii_lowercase()))
-            {
-                continue;
+            if !negated_lower.is_empty() {
+                let hay = format!("{} {}", item.display_name, item.relpath).to_ascii_lowercase();
+                if negated_lower.iter().any(|neg| hay.contains(neg.as_str())) {
+                    continue;
+                }
             }
             // BPM range filter (strict: skips unknowns and tracks excluded count!)
             if bpm_min.is_some() || bpm_max.is_some() {
@@ -920,20 +1426,14 @@ impl Broker {
                     }
                 }
             }
-            // Musical key filter
-            if let Some(ref kf) = key_filter {
+            // Musical key filter (handles Fm / F:min / "F minor" / C#m / Db minor / Cmaj / C)
+            if let Some(ref kf_norm) = key_filter_norm {
                 let k_val = item
                     .audio
                     .as_ref()
                     .and_then(|a| a.key.as_deref())
                     .or_else(|| item.metadata.get("musical_key").and_then(|v| v.as_str()));
-                let norm = |s: &str| {
-                    s.to_ascii_lowercase()
-                        .replace(" minor", ":min")
-                        .replace(" major", ":maj")
-                        .replace("dm", "d:min")
-                };
-                if k_val.map(norm) != Some(norm(kf)) {
+                if k_val.map(normalize_musical_key).as_deref() != Some(kf_norm.as_str()) {
                     continue;
                 }
             }
@@ -1227,12 +1727,13 @@ impl Broker {
             });
         };
 
-        let mut stmt = self.catalog.conn().prepare(
+        let mut stmt = self.catalog.conn().prepare_cached(
             "SELECT h.id, af.timbre_vec
-             FROM live_head h
-             JOIN location l ON l.id = h.loc
+             FROM location l
+             JOIN revision h ON h.id = l.head_rev
              JOIN audio_features af ON af.digest = h.digest
-             WHERE l.root_id IN (SELECT value FROM json_each(?1))
+             WHERE l.live = 1
+               AND l.root_id IN (SELECT value FROM json_each(?1))
                AND h.id <> ?2
                AND af.timbre_vec IS NOT NULL",
         )?;
@@ -1266,6 +1767,22 @@ impl Broker {
     }
 
     pub fn preview_audio(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
+        // Audio previews (and the app's image-preview route, which shares this
+        // resolver) accept playable audio plus previewable image formats.
+        self.preview_checked(grant, revision_id, true, true)
+    }
+
+    pub fn preview_file(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
+        self.preview_checked(grant, revision_id, false, true)
+    }
+
+    fn preview_checked(
+        &self,
+        grant: &Grant,
+        revision_id: &str,
+        allow_audio: bool,
+        allow_images: bool,
+    ) -> Result<PreviewAudio> {
         if grant.revoked {
             return Err(BrokerError::Unavailable);
         }
@@ -1279,7 +1796,9 @@ impl Broker {
                  JOIN location l ON l.id = rev.loc
                  JOIN root r ON r.id = l.root_id
                  WHERE rev.id = ?1
-                   AND l.root_id IN (SELECT value FROM json_each(?2))",
+                   AND l.root_id IN (SELECT value FROM json_each(?2))
+                   AND l.live = 1
+                   AND l.head_rev = rev.id",
                 params![revision_id, serde_json::to_string(allowed)?],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -1289,16 +1808,43 @@ impl Broker {
             return Err(BrokerError::Offline);
         }
         let rel_str = String::from_utf8_lossy(&relpath).into_owned();
-        let full = PathBuf::from(String::from_utf8_lossy(&mount_path).into_owned()).join(&rel_str);
-        if !full.is_file() {
+        let ext = Path::new(&rel_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext_permitted = (allow_audio && is_previewable_audio_ext(&ext))
+            || (allow_images && is_previewable_image_ext(&ext));
+        if !ext_permitted {
+            return Err(BrokerError::Unavailable);
+        }
+
+        let root_path = PathBuf::from(String::from_utf8_lossy(&mount_path).into_owned());
+        let full = root_path.join(&rel_str);
+        let sym_meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(_) => return Err(BrokerError::Offline),
+        };
+        // Reject symlink leaves outright and verify the canonical target stays
+        // strictly inside the canonicalized enrolled root.
+        if sym_meta.file_type().is_symlink() {
+            return Err(BrokerError::Unavailable);
+        }
+        let canon_root =
+            std::fs::canonicalize(&root_path).map_err(|_| BrokerError::Unavailable)?;
+        let canon_file = std::fs::canonicalize(&full).map_err(|_| BrokerError::Unavailable)?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(BrokerError::Unavailable);
+        }
+        if !canon_file.is_file() {
             return Err(BrokerError::Offline);
         }
-        let display_name = full
+        let display_name = Path::new(&rel_str)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(rel_str);
         Ok(PreviewAudio {
-            file_path: full,
+            file_path: canon_file,
             display_name,
             size_bytes,
         })
@@ -1343,6 +1889,7 @@ impl Broker {
                 params![req.src_rev, req.target_id],
             )?;
         }
+        self.bump_write_epoch();
         Ok(())
     }
 
@@ -1352,37 +1899,71 @@ impl Broker {
         grant: &Grant,
         allowed: &[RootId],
     ) -> Result<Option<SearchItemDto>> {
-        let row = self
+        let allowed_set: HashSet<&str> = allowed.iter().map(|s| s.as_str()).collect();
+        let has_edges: bool = self
             .catalog
             .conn()
-            .query_row(
-                "SELECT rev.id, l.id, l.root_id, r.label, l.relpath, l.ext, l.kind,
-                        rev.size_bytes, rev.mtime_ns, r.online, l.missing,
-                        rev.digest, rev.metadata_json
-                 FROM revision rev
-                 JOIN location l ON l.id = rev.loc
-                 JOIN root r ON r.id = l.root_id
-                 WHERE rev.id = ?1
-                   AND l.root_id IN (SELECT value FROM json_each(?2))",
-                params![revision_id, serde_json::to_string(allowed)?],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Vec<u8>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, u64>(7)?,
-                        r.get::<_, i64>(8)?,
-                        r.get::<_, bool>(9)?,
-                        r.get::<_, bool>(10)?,
-                        r.get::<_, Option<String>>(11)?,
-                        r.get::<_, String>(12)?,
-                    ))
-                },
-            )
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM edge LIMIT 1)")?
+            .query_row([], |r| r.get(0))?;
+        self.hydrate_item_inner(revision_id, grant, allowed, &allowed_set, has_edges, None)
+    }
+
+    fn hydrate_item_inner(
+        &self,
+        revision_id: &str,
+        grant: &Grant,
+        allowed: &[RootId],
+        allowed_set: &HashSet<&str>,
+        has_edges: bool,
+        cache: Option<&SemanticAudioCache>,
+    ) -> Result<Option<SearchItemDto>> {
+        let mut stmt = self.catalog.conn().prepare_cached(
+            "SELECT rev.id, l.id, l.root_id, r.label, l.relpath, l.ext, l.kind,
+                    rev.size_bytes, rev.mtime_ns, r.online, l.missing,
+                    rev.digest, rev.metadata_json,
+                    af.sample_rate, af.channels, af.bit_depth, af.duration_ms,
+                    af.bpm, af.musical_key, af.loudness_lufs, af.peaks_json,
+                    af.descriptors_json
+             FROM revision rev
+             JOIN location l ON l.id = rev.loc
+             JOIN root r ON r.id = l.root_id
+             LEFT JOIN audio_features af ON af.digest = rev.digest
+             WHERE rev.id = ?1",
+        )?;
+        let row = stmt
+            .query_row([revision_id], |r| {
+                let sample_rate: Option<u32> = r.get(13)?;
+                let af_cols = match sample_rate {
+                    Some(sr) => Some((
+                        sr,
+                        r.get::<_, u16>(14)?,
+                        r.get::<_, u16>(15)?,
+                        r.get::<_, u64>(16)?,
+                        r.get::<_, Option<f64>>(17)?,
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<f64>>(19)?,
+                        r.get::<_, String>(20)?,
+                        r.get::<_, String>(21)?,
+                    )),
+                    None => None,
+                };
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, u64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, bool>(9)?,
+                    r.get::<_, bool>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
+                    af_cols,
+                ))
+            })
             .optional()?;
 
         let Some((
@@ -1399,55 +1980,85 @@ impl Broker {
             missing,
             digest,
             metadata_json,
+            af_cols,
         )) = row
         else {
             return Ok(None);
         };
+
+        if !allowed_set.contains(root_id.as_str()) {
+            return Ok(None);
+        }
 
         let rel_str = String::from_utf8_lossy(&relpath_bytes).into_owned();
         let display_name = Path::new(&rel_str)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel_str.clone());
-        let metadata: Value = serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}));
+        let metadata: Value = if metadata_json == "{}" || metadata_json.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({}))
+        };
 
-        let audio = if let Some(ref dig) = digest {
-            self.catalog.get_audio_features(dig)?.map(|af| {
-                let parsed_peaks: Value =
-                    serde_json::from_str(&af.peaks_json).unwrap_or_else(|_| json!({}));
-                let peaks_64 = parsed_peaks
-                    .get("bars_64")
-                    .and_then(|v| serde_json::from_value::<Vec<f32>>(v.clone()).ok())
-                    .unwrap_or_default();
-                let peaks_200 = parsed_peaks
-                    .get("bars_200")
-                    .and_then(|v| serde_json::from_value::<Vec<f32>>(v.clone()).ok())
-                    .unwrap_or_default();
+        let audio = af_cols.map(
+            |(
+                sample_rate,
+                channels,
+                bit_depth,
+                duration_ms,
+                af_bpm,
+                af_key,
+                loudness_lufs,
+                peaks_json,
+                descriptors_json,
+            )| {
+                let parsed_peaks: PeaksJson =
+                    serde_json::from_str(&peaks_json).unwrap_or(PeaksJson {
+                        bars_64: Vec::new(),
+                        bars_200: Vec::new(),
+                    });
+                let acoustic_tags = cache
+                    .and_then(|c| c.by_rev.get(&rev_id).map(|&idx| c.rows[idx].top_acoustic_tags.clone()))
+                    .unwrap_or_else(|| {
+                        if descriptors_json == "{}" || descriptors_json.is_empty() {
+                            Vec::new()
+                        } else {
+                            serde_json::from_str::<TagsOnlyJson>(&descriptors_json)
+                                .ok()
+                                .map(|p| extract_top_acoustic_tags(&p.tags))
+                                .unwrap_or_default()
+                        }
+                    });
                 AudioMetaDto {
-                    sample_rate: af.sample_rate,
-                    channels: af.channels,
-                    bit_depth: af.bit_depth,
-                    duration_ms: af.duration_ms,
-                    bpm: af.bpm.or_else(|| metadata.get("bpm").and_then(|v| v.as_f64())),
-                    key: af.musical_key.or_else(|| {
+                    sample_rate,
+                    channels,
+                    bit_depth,
+                    duration_ms,
+                    bpm: af_bpm.or_else(|| metadata.get("bpm").and_then(|v| v.as_f64())),
+                    key: af_key.or_else(|| {
                         metadata
                             .get("musical_key")
                             .and_then(|v| v.as_str())
                             .map(String::from)
                     }),
-                    loudness_lufs: af.loudness_lufs,
-                    peaks_64,
-                    peaks_200,
+                    loudness_lufs,
+                    peaks_64: parsed_peaks.bars_64,
+                    peaks_200: parsed_peaks.bars_200,
+                    acoustic_tags,
                 }
-            })
-        } else {
-            None
-        };
+            },
+        );
 
         // Authorized link count (never leak unauthorized neighbor counts!)
-        let incoming_cnt = self.catalog.incoming_edges(&loc_id, true, allowed)?.len()
-            + self.catalog.incoming_edges(&rev_id, true, allowed)?.len();
-        let outgoing_cnt = self.catalog.outgoing_edges(&rev_id, allowed)?.len();
+        let link_count = if has_edges {
+            let incoming_cnt = self.catalog.incoming_edges(&loc_id, true, allowed)?.len()
+                + self.catalog.incoming_edges(&rev_id, true, allowed)?.len();
+            let outgoing_cnt = self.catalog.outgoing_edges(&rev_id, allowed)?.len();
+            incoming_cnt + outgoing_cnt
+        } else {
+            0
+        };
 
         let availability = if !online {
             "offline"
@@ -1457,14 +2068,13 @@ impl Broker {
             "online"
         };
 
-        let preview_url = match ext.to_ascii_lowercase().as_str() {
-            "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aif" | "aiff" => {
-                Some(format!("/api/v1/preview/audio/{rev_id}"))
-            }
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => {
-                Some(format!("/api/v1/preview/file/{rev_id}"))
-            }
-            _ => None,
+        let ext_lc = ext.to_ascii_lowercase();
+        let preview_url = if is_previewable_audio_ext(&ext_lc) {
+            Some(format!("/api/v1/preview/audio/{rev_id}"))
+        } else if is_previewable_image_ext(&ext_lc) {
+            Some(format!("/api/v1/preview/file/{rev_id}"))
+        } else {
+            None
         };
 
         Ok(Some(SearchItemDto {
@@ -1489,7 +2099,7 @@ impl Broker {
             metadata,
             audio,
             preview_url,
-            link_count: incoming_cnt + outgoing_cnt,
+            link_count,
             similarity: None,
             matched_excerpt: None,
         }))
@@ -1564,6 +2174,60 @@ impl Broker {
             .optional()?;
         Ok(row)
     }
+}
+
+fn is_previewable_audio_ext(ext: &str) -> bool {
+    let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    is_supported_audio_ext(&cleaned)
+        && !matches!(
+            cleaned.as_str(),
+            "mid" | "midi" | "mp4" | "webm" | "opus" | "wma"
+        )
+}
+
+fn is_previewable_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp"
+    )
+}
+
+/// Normalize musical key expressions to `<root>:<min|maj>`.
+/// Accepts `Fm`, `F:min`, `F minor`, `C#m`, `Db minor`, `Cmaj`, `C`, etc.
+fn normalize_musical_key(raw: &str) -> String {
+    let s = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut chars = s.chars().peekable();
+    let Some(root_ch) = chars.next() else {
+        return s;
+    };
+    if !('a'..='g').contains(&root_ch) {
+        return s;
+    }
+    let mut root = String::new();
+    root.push(root_ch);
+    if matches!(chars.peek(), Some('#') | Some('b')) {
+        if let Some(acc) = chars.next() {
+            root.push(acc);
+        }
+    }
+    let rest: String = chars.collect();
+    let rest = rest
+        .trim()
+        .trim_start_matches([':', ' ', '-', '_'])
+        .trim();
+    let quality = if rest.is_empty() {
+        "maj"
+    } else if matches!(rest, "m" | "min" | "minor") || rest.starts_with("min") {
+        "min"
+    } else if matches!(rest, "maj" | "major") || rest.starts_with("maj") {
+        "maj"
+    } else {
+        return s;
+    };
+    format!("{root}:{quality}")
 }
 
 struct NaturalIntent {

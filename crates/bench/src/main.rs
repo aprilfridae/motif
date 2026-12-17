@@ -1,10 +1,13 @@
 use broker::indexer::CatalogWatchSink;
+use broker::{Broker, SearchParams};
 use catalog::{Catalog, EntryInput, FileStat, RootId};
 use query::{
-    decode_wav_reader, peak_pyramid, timbre_vector, top_k_similar, top_k_similar_unit, DIMENSIONS,
+    analyze_audio, decode_wav_reader, encode_semantic_bytes, peak_pyramid, timbre_vector,
+    top_k_similar, top_k_similar_unit, DIMENSIONS,
 };
 use rusqlite::params;
 use serde::Serialize;
+use serde_json::json;
 use std::fs;
 use std::hint::black_box;
 use std::io::Cursor;
@@ -89,6 +92,14 @@ struct DspScanMetrics {
 }
 
 #[derive(Serialize)]
+struct BrokerIndexAudioMetrics {
+    files: usize,
+    total_ms: f64,
+    files_per_sec: f64,
+    audio_analyzed: usize,
+}
+
+#[derive(Serialize)]
 struct BenchReport {
     ingest_10k: IngestMetrics,
     ingest_10k_single: IngestMetrics,
@@ -98,6 +109,9 @@ struct BenchReport {
     audio_dsp_100: AudioDspMetrics,
     dsp_scan_100k: DspScanMetrics,
     dsp_scan_100k_unit: DspScanMetrics,
+    audio_intel_100: AudioDspMetrics,
+    broker_index_audio_50: BrokerIndexAudioMetrics,
+    semantic_search_10k: QueryLatencyMetrics,
 }
 
 fn make_ingest_items(n: usize) -> Vec<(EntryInput, FileStat)> {
@@ -665,18 +679,429 @@ fn bench_dsp_scan_100k() -> (DspScanMetrics, DspScanMetrics) {
     (standard, unit)
 }
 
+fn synth_archetype_wav(archetype: usize, seed: u64, rate: u32, dur_secs: f32) -> Vec<u8> {
+    let frames = (rate as f32 * dur_secs).round() as usize;
+    let mut rng = Rng::new(seed.max(1));
+    let mut buf = Cursor::new(Vec::with_capacity(frames * 2 + 64));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(&mut buf, spec).unwrap();
+    let sr_f = rate as f32;
+    let mut prev_noise = 0.0f32;
+    let mut kick_phase = 0.0f32;
+    let base_off = (seed % 17) as f32;
+
+    for i in 0..frames {
+        let t = i as f32 / sr_f;
+        let sample = match archetype % 6 {
+            // 0: Distorted 808 bass
+            0 => {
+                let f0 = 48.0 + base_off;
+                let atk = (t / 0.005).min(1.0);
+                let rel = ((dur_secs - t) / 0.02).clamp(0.0, 1.0);
+                let fund = (std::f32::consts::TAU * f0 * t).sin();
+                let oct = (std::f32::consts::TAU * (f0 * 2.0) * t).sin();
+                let y = (8.0 * fund).tanh() + 0.35 * (8.0 * oct).tanh();
+                (y / 1.35) * 0.85 * atk * rel
+            }
+            // 1: Bright crisp hi-hat
+            1 => {
+                let white = rng.next_signed_f32();
+                let hp = white - 0.92 * prev_noise;
+                prev_noise = white;
+                let atk = (t / 0.001).min(1.0);
+                let dec = (-14.0 * t).exp();
+                let metallic = (std::f32::consts::TAU * (9200.0 + base_off * 110.0) * t).sin()
+                    * 0.22
+                    + (std::f32::consts::TAU * (12400.0 + base_off * 80.0) * t).sin() * 0.18;
+                (hp * 0.55 + metallic) * atk * dec * 0.85
+            }
+            // 2: Warm pad (slow attack, sustained chord)
+            2 => {
+                let root = 196.0 + base_off * 4.0;
+                let atk = (t / 0.28).min(1.0);
+                let rel = ((dur_secs - t) / 0.08).clamp(0.0, 1.0);
+                let s1 = (std::f32::consts::TAU * root * t).sin();
+                let s2 = (std::f32::consts::TAU * (root * 1.189) * t).sin();
+                let s3 = (std::f32::consts::TAU * (root * 1.498) * t).sin();
+                let s4 = (std::f32::consts::TAU * (root * 2.004) * t).sin() * 0.35;
+                (s1 + s2 + s3 + s4) * 0.24 * atk * rel
+            }
+            // 3: 140 BPM rhythmic loop
+            3 => {
+                let beat_period = 60.0 / 140.0;
+                let beat_t = t % beat_period;
+                let k_freq = 48.0 + 120.0 * (-beat_t / 0.015).exp();
+                kick_phase += std::f32::consts::TAU * k_freq / sr_f;
+                let k_env = (beat_t / 0.002).min(1.0) * (-beat_t / 0.09).exp();
+                let kick = kick_phase.sin() * k_env * 0.72;
+                let hat_t = t % (beat_period * 0.5);
+                let white = rng.next_signed_f32();
+                let hp = white - 0.90 * prev_noise;
+                prev_noise = white;
+                let hat = hp * (-hat_t / 0.018).exp() * 0.28;
+                (kick + hat).clamp(-0.98, 0.98)
+            }
+            // 4: Clean pure sub bass
+            4 => {
+                let f0 = 48.0 + base_off * 0.7;
+                let atk = (t / 0.01).min(1.0);
+                let rel = ((dur_secs - t) / 0.02).clamp(0.0, 1.0);
+                (std::f32::consts::TAU * f0 * t).sin() * 0.80 * atk * rel
+            }
+            // 5: Punchy kick
+            _ => {
+                let k_freq = 46.0 + (134.0 + base_off) * (-t / 0.012).exp();
+                kick_phase += std::f32::consts::TAU * k_freq / sr_f;
+                let atk = (t / 0.003).min(1.0);
+                let dec = (-(t.max(0.003) - 0.003) / 0.11).exp();
+                kick_phase.sin() * atk * dec * 0.90
+            }
+        };
+        let s16 = (sample.clamp(-0.98, 0.98) * 32767.0) as i16;
+        writer.write_sample(s16).unwrap();
+    }
+    writer.finalize().unwrap();
+    buf.into_inner()
+}
+
+fn bench_audio_intel_100() -> AudioDspMetrics {
+    const N: usize = 100;
+    let decoded_tracks: Vec<_> = (0..N)
+        .map(|i| {
+            let archetype = i % 4;
+            let dur = match archetype {
+                0 => 1.4,
+                1 => 1.0,
+                2 => 1.8,
+                _ => 2.0,
+            };
+            let wav = synth_archetype_wav(archetype, 0x1A7E_0000 + i as u64, 44_100, dur);
+            decode_wav_reader(Cursor::new(wav.as_slice())).unwrap()
+        })
+        .collect();
+
+    let t0 = Instant::now();
+    let mut checksum = 0.0f64;
+    for decoded in &decoded_tracks {
+        let profile = analyze_audio(
+            &decoded.mono,
+            decoded.info.sample_rate,
+            None,
+            decoded.info.duration_ms,
+        );
+        checksum += profile.spectral_centroid_hz as f64
+            + profile.saturation_index as f64
+            + profile.bpm.unwrap_or(0.0)
+            + profile.semantic_vec[0] as f64
+            + profile.tags.len() as f64;
+        black_box(profile);
+    }
+    let elapsed = t0.elapsed();
+    let total_ms = elapsed.as_secs_f64() * 1000.0;
+
+    AudioDspMetrics {
+        files: N,
+        total_ms,
+        ms_per_file: total_ms / N as f64,
+        files_per_sec: N as f64 / elapsed.as_secs_f64(),
+        checksum,
+    }
+}
+
+fn bench_broker_index_audio_50() -> BrokerIndexAudioMetrics {
+    const N: usize = 50;
+    let media_dir = tempfile::tempdir().unwrap();
+    let db_dir = tempfile::tempdir().unwrap();
+
+    for i in 0..N {
+        let wav = synth_archetype_wav(i % 4, 0xB80C_0000 + i as u64, 44_100, 1.0);
+        fs::write(media_dir.path().join(format!("track_{i:03}.wav")), wav).unwrap();
+    }
+
+    let probe = OsVolumeProbe;
+    let VolumeState::Online { volume_token } = probe.probe_volume(media_dir.path()) else {
+        panic!("tempdir volume should be online");
+    };
+
+    let broker = Broker::open(db_dir.path().join("broker_index_50.db")).unwrap();
+    broker
+        .catalog()
+        .enroll_root(
+            "audio_bench",
+            "Audio Bench",
+            media_dir.path().as_os_str().as_encoded_bytes(),
+            &volume_token,
+            true,
+        )
+        .unwrap();
+
+    let t0 = Instant::now();
+    let summary = broker.scan_root("audio_bench").unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        summary.audio_analyzed, N,
+        "expected all {N} distinct WAV files to be analyzed"
+    );
+
+    let total_ms = elapsed.as_secs_f64() * 1000.0;
+    BrokerIndexAudioMetrics {
+        files: N,
+        total_ms,
+        files_per_sec: N as f64 / elapsed.as_secs_f64(),
+        audio_analyzed: summary.audio_analyzed,
+    }
+}
+
+fn bench_semantic_search_10k() -> QueryLatencyMetrics {
+    const N: usize = 10_000;
+    const WARMUPS: usize = 5;
+    const QUERIES: usize = 30;
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(db_dir.path().join("semantic_10k.db")).unwrap();
+    {
+        let cat = broker.catalog();
+        cat.enroll_root("ssd", "Studio SSD", b"/studio", "vol-ssd", true)
+            .unwrap();
+        cat.enroll_root("usb", "Sample Drive", b"/samples", "vol-usb", false)
+            .unwrap();
+
+        // Analyze 12 real templates (2 variants of each of the 6 archetypes)
+        let mut templates: Vec<(Vec<u8>, String, Option<f64>, Option<String>, u64, String)> =
+            Vec::with_capacity(12);
+        let specs = [
+            (0usize, 1.4f32, None),
+            (0, 1.5, None),
+            (1, 0.35, None),
+            (1, 0.32, None),
+            (2, 1.8, None),
+            (2, 1.9, None),
+            (3, 2.4, Some(140.0)),
+            (3, 2.5, Some(140.0)),
+            (4, 1.5, None),
+            (4, 1.6, None),
+            (5, 0.34, None),
+            (5, 0.36, None),
+        ];
+        let peaks_json = serde_json::to_string(&json!({
+            "bars_64": vec![0.5f32; 64],
+            "bars_200": vec![0.4f32; 200],
+        }))
+        .unwrap();
+        for (idx, &(arch, dur, force_bpm)) in specs.iter().enumerate() {
+            let wav = synth_archetype_wav(arch, 0x5E3A_0000 + idx as u64, 44_100, dur);
+            let decoded = decode_wav_reader(Cursor::new(wav.as_slice())).unwrap();
+            let mut profile = analyze_audio(
+                &decoded.mono,
+                decoded.info.sample_rate,
+                None,
+                decoded.info.duration_ms,
+            );
+            if let Some(b) = force_bpm {
+                if profile.bpm.is_none() {
+                    profile.bpm = Some(b);
+                }
+            }
+            let bpm = force_bpm.or(profile.bpm);
+            let key = profile.musical_key.clone();
+            let sem_bytes = encode_semantic_bytes(&profile.semantic_vec);
+            let desc_json = serde_json::to_string(&profile).unwrap();
+            templates.push((
+                sem_bytes,
+                desc_json,
+                bpm,
+                key,
+                decoded.info.duration_ms,
+                peaks_json.clone(),
+            ));
+        }
+
+        let conn = cat.conn();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        {
+            let mut ins_loc = conn
+                .prepare(
+                    "INSERT INTO location(id,root_id,relpath,search_key,stem,ext,kind,fs_key,live,head_rev)
+                     VALUES(?1,?2,?3,?4,?5,'wav','audio',?6,1,?7)",
+                )
+                .unwrap();
+            let mut ins_content = conn
+                .prepare("INSERT OR IGNORE INTO content(digest,bytes) VALUES(?1,?2)")
+                .unwrap();
+            let mut ins_rev = conn
+                .prepare(
+                    "INSERT INTO revision(id,loc,seq,digest,size_bytes,mtime_ns,observed_ns,metadata_json)
+                     VALUES(?1,?2,1,?3,?4,?5,?6,'{}')",
+                )
+                .unwrap();
+            let mut ins_af = conn
+                .prepare(
+                    "INSERT OR IGNORE INTO audio_features(
+                        digest,sample_rate,channels,bit_depth,duration_ms,bpm,musical_key,
+                        loudness_lufs,peaks_json,timbre_vec,semantic_vec,descriptors_json,recipe_version
+                     ) VALUES(?1,44100,1,16,?2,?3,?4,-12.0,?5,NULL,?6,?7,'audio.v2')",
+                )
+                .unwrap();
+            let mut ins_seg = conn
+                .prepare(
+                    "INSERT INTO segment(rev,recipe,kind,locator,summary,metadata_json)
+                     VALUES(?1,'filename.v1','name','path',?2,'{}')",
+                )
+                .unwrap();
+
+            for i in 0..N {
+                let root = if i < N / 2 { "ssd" } else { "usb" };
+                let pack = (i / 100) % 100;
+                let tpl_idx = i % templates.len();
+                let (ref sem_bytes, ref desc_json, bpm, ref key, dur_ms, ref pjson) =
+                    templates[tpl_idx];
+                let folder = if tpl_idx == 6 || tpl_idx == 7 {
+                    format!("trap_loops/pack_{pack:03}")
+                } else {
+                    format!("vault/pack_{pack:03}")
+                };
+                let stem = format!("TRACK_{i:05}");
+                let rel_str = format!("{folder}/{stem}.wav");
+                let search_key = if root == "ssd" {
+                    rel_str.clone()
+                } else {
+                    rel_str.to_ascii_lowercase()
+                };
+                let loc_id = format!("sloc-{i:05}");
+                let rev_id = format!("srev-{i:05}");
+                let digest = format!("sdig-{i:05}");
+                let bytes = (dur_ms * 88) + 44;
+                let mut fs_key = [0u8; 16];
+                fs_key[..8]
+                    .copy_from_slice(&(if root == "ssd" { 1u64 } else { 2u64 }).to_le_bytes());
+                fs_key[8..].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+
+                ins_loc
+                    .execute(params![
+                        loc_id,
+                        root,
+                        rel_str.as_bytes(),
+                        search_key,
+                        stem,
+                        &fs_key[..],
+                        rev_id,
+                    ])
+                    .unwrap();
+                ins_content.execute(params![digest, bytes]).unwrap();
+                ins_rev
+                    .execute(params![
+                        rev_id,
+                        loc_id,
+                        digest,
+                        bytes,
+                        1_700_000_000i64 + i as i64 * 1000,
+                        1_700_000_000i64,
+                    ])
+                    .unwrap();
+                ins_af
+                    .execute(params![
+                        digest,
+                        dur_ms,
+                        bpm,
+                        key.as_deref(),
+                        pjson,
+                        sem_bytes,
+                        desc_json,
+                    ])
+                    .unwrap();
+                let seg_summary = format!("{stem}.wav {folder} audio sample");
+                ins_seg.execute(params![rev_id, seg_summary]).unwrap();
+            }
+        }
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    let grant = broker.desktop_grant().unwrap();
+    const QUERY_SET: [&str; 6] = [
+        "distorted bass",
+        "bright crisp hihat",
+        "warm pad",
+        "punchy kick",
+        "bass -distorted",
+        "140 bpm trap",
+    ];
+
+    for i in 0..WARMUPS {
+        let q = QUERY_SET[i % QUERY_SET.len()];
+        let resp = broker
+            .search(
+                &grant,
+                &SearchParams {
+                    q: q.to_string(),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        black_box(resp);
+    }
+
+    let mut latencies = Vec::with_capacity(QUERIES);
+    let mut total_hits = 0usize;
+    let total_t0 = Instant::now();
+    for i in 0..QUERIES {
+        let q = QUERY_SET[i % QUERY_SET.len()];
+        let t0 = Instant::now();
+        let resp = broker
+            .search(
+                &grant,
+                &SearchParams {
+                    q: q.to_string(),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_hits += resp.items.len();
+        black_box(resp);
+        latencies.push(dt_ms);
+    }
+    let total_secs = total_t0.elapsed().as_secs_f64();
+    assert!(
+        total_hits > 100,
+        "expected >100 semantic search hits across 30 queries, got {total_hits}"
+    );
+    latencies.sort_by(|a, b| a.total_cmp(b));
+
+    QueryLatencyMetrics {
+        rows: N,
+        queries: QUERIES,
+        total_hits,
+        p50_ms: percentile(&latencies, 0.50),
+        p95_ms: percentile(&latencies, 0.95),
+        qps: QUERIES as f64 / total_secs,
+    }
+}
+
 fn main() {
     eprintln!("Running Motif release benchmark suite...");
     let (ingest_10k, ingest_10k_single) = bench_ingest_10k();
-    eprintln!("  [1/6] ingest_10k done");
+    eprintln!("  [1/9] ingest_10k done");
     let (exact_100k, fts_100k) = bench_exact_and_fts_100k();
-    eprintln!("  [2/6] exact_100k & [3/6] fts_100k done");
+    eprintln!("  [2/9] exact_100k & [3/9] fts_100k done");
     let watch_reconcile_2k = bench_watch_reconcile_2k();
-    eprintln!("  [4/6] watch_reconcile_2k done");
+    eprintln!("  [4/9] watch_reconcile_2k done");
     let audio_dsp_100 = bench_audio_dsp_100();
-    eprintln!("  [5/6] audio_dsp_100 done");
+    eprintln!("  [5/9] audio_dsp_100 done");
     let (dsp_scan_100k, dsp_scan_100k_unit) = bench_dsp_scan_100k();
-    eprintln!("  [6/6] dsp_scan_100k done");
+    eprintln!("  [6/9] dsp_scan_100k done");
+    let audio_intel_100 = bench_audio_intel_100();
+    eprintln!("  [7/9] audio_intel_100 done");
+    let broker_index_audio_50 = bench_broker_index_audio_50();
+    eprintln!("  [8/9] broker_index_audio_50 done");
+    let semantic_search_10k = bench_semantic_search_10k();
+    eprintln!("  [9/9] semantic_search_10k done");
 
     let report = BenchReport {
         ingest_10k,
@@ -687,6 +1112,9 @@ fn main() {
         audio_dsp_100,
         dsp_scan_100k,
         dsp_scan_100k_unit,
+        audio_intel_100,
+        broker_index_audio_50,
+        semantic_search_10k,
     };
 
     println!("================================================================================");
@@ -753,6 +1181,27 @@ fn main() {
         report.dsp_scan_100k_unit.p50_ms,
         report.dsp_scan_100k_unit.p95_ms,
         report.dsp_scan_100k_unit.vectors_per_sec / 1e6
+    );
+    println!(
+        "{:<24} | {:>11.2} ms | {:>8.3} ms/fl | {:>11.1} files/s",
+        "audio_intel_100",
+        report.audio_intel_100.total_ms,
+        report.audio_intel_100.ms_per_file,
+        report.audio_intel_100.files_per_sec
+    );
+    println!(
+        "{:<24} | {:>11.2} ms | {:>10} aud | {:>11.1} files/s",
+        "broker_index_audio_50",
+        report.broker_index_audio_50.total_ms,
+        report.broker_index_audio_50.audio_analyzed,
+        report.broker_index_audio_50.files_per_sec
+    );
+    println!(
+        "{:<24} | {:>8.3} ms p50| {:>8.3} ms p95| {:>13.1} qps",
+        "semantic_search_10k",
+        report.semantic_search_10k.p50_ms,
+        report.semantic_search_10k.p95_ms,
+        report.semantic_search_10k.qps
     );
     println!("================================================================================");
     println!("JSON:");

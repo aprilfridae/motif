@@ -2,16 +2,22 @@
 //! (`reader-flp`, `reader-gltf`, `query::wav`/`dsp`, text docs) with content-digest
 //! caching for audio derivatives and conservative reference resolution.
 
+use crate::media_readers::{extract_design, extract_pdf};
 use crate::Result;
 use catalog::{AudioFeatures, Catalog, EdgeInput, EntryInput, FileStat, ObserveAction, SegmentInput};
-use query::{decode_wav, peak_pyramid, timbre_vector, DIMENSIONS};
+use query::{
+    analyze_audio, decode_audio_any, encode_semantic_bytes, is_decodable_audio_ext,
+    is_supported_audio_ext, parse_midi_file, peak_pyramid, timbre_vector, AcousticProfile,
+    EmbeddedAudioMeta, DIMENSIONS,
+};
+use rayon::prelude::*;
 use reader_api::{BoundedReader, FileBoundedReader, ProbeResult, Reader, ReaderSettings};
 use reader_flp::FlpReader;
 use reader_gltf::GltfReader;
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use watch::{
@@ -27,11 +33,13 @@ pub fn classify_kind_from_path(relpath: &[u8]) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "wav" | "flac" | "mp3" | "ogg" | "aif" | "aiff" | "m4a" | "mid" | "midi" => "audio",
+        e if is_supported_audio_ext(e) => "audio",
         "flp" | "prproj" | "als" | "rpp" => "project",
         "gltf" | "glb" | "blend" | "usd" | "usda" | "usdc" | "obj" | "fbx" => "3d",
         "mp4" | "mov" | "mkv" | "webm" | "avi" => "video",
-        "psd" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "svg" | "exr" => "design",
+        "psd" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "svg" | "exr" | "gif" | "bmp" => {
+            "design"
+        }
         "pdf" | "md" | "txt" | "lrc" | "srt" | "vtt" | "docx" | "pptx" | "xlsx" | "json" => "document",
         _ => "other",
     }
@@ -314,6 +322,218 @@ pub fn decode_timbre_bytes(bytes: &[u8]) -> Option<[f32; DIMENSIONS]> {
     Some(out)
 }
 
+/// Embedded audio metadata cached inside `audio_features.descriptors_json`
+/// under `_embedded_meta` so digest-cache hits can still publish tags/lyrics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EmbeddedMetaCache {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    year: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    lyrics: Vec<String>,
+}
+
+impl EmbeddedMetaCache {
+    fn from_decoded(meta: &EmbeddedAudioMeta) -> Self {
+        Self {
+            title: meta.title.clone(),
+            artist: meta.artist.clone(),
+            album: meta.album.clone(),
+            genre: meta.genre.clone(),
+            year: meta.year.clone(),
+            comment: meta.comment.clone(),
+            lyrics: meta.lyrics.clone(),
+        }
+    }
+
+    fn tag_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        if let Some(ref v) = self.title {
+            if !v.is_empty() {
+                pairs.push(("title".into(), v.clone()));
+            }
+        }
+        if let Some(ref v) = self.artist {
+            if !v.is_empty() {
+                pairs.push(("artist".into(), v.clone()));
+            }
+        }
+        if let Some(ref v) = self.album {
+            if !v.is_empty() {
+                pairs.push(("album".into(), v.clone()));
+            }
+        }
+        if let Some(ref v) = self.genre {
+            if !v.is_empty() {
+                pairs.push(("genre".into(), v.clone()));
+            }
+        }
+        if let Some(ref v) = self.year {
+            if !v.is_empty() {
+                pairs.push(("year".into(), v.clone()));
+            }
+        }
+        if let Some(ref v) = self.comment {
+            if !v.is_empty() {
+                pairs.push(("comment".into(), v.clone()));
+            }
+        }
+        pairs
+    }
+
+    fn lyric_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for raw in &self.lyrics {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+        lines
+    }
+}
+
+#[derive(Deserialize)]
+struct DescriptorsEnvelope {
+    #[serde(default, rename = "_embedded_meta")]
+    embedded_meta: Option<EmbeddedMetaCache>,
+}
+
+fn parse_embedded_meta(descriptors_json: &str) -> Option<EmbeddedMetaCache> {
+    serde_json::from_str::<DescriptorsEnvelope>(descriptors_json)
+        .ok()
+        .and_then(|env| env.embedded_meta)
+}
+
+struct TxGuard<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> TxGuard<'a> {
+    fn begin(conn: &'a Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> rusqlite::Result<()> {
+        self.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn replace_segments_in_tx(
+    conn: &Connection,
+    rev: &str,
+    recipe: &str,
+    segments: &[SegmentInput<'_>],
+) -> Result<()> {
+    conn.prepare_cached("DELETE FROM segment WHERE rev=?1 AND recipe=?2")?
+        .execute([rev, recipe])?;
+    if !segments.is_empty() {
+        let mut ins = conn.prepare_cached(
+            "INSERT INTO segment(rev,recipe,kind,locator,summary,metadata_json)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+        )?;
+        for s in segments {
+            ins.execute(params![
+                rev,
+                recipe,
+                s.kind,
+                s.locator,
+                s.summary,
+                s.metadata_json
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+struct ComputedAudio {
+    features: AudioFeatures,
+    profile: AcousticProfile,
+    meta_cache: EmbeddedMetaCache,
+    final_bpm: Option<f64>,
+    final_key: Option<String>,
+}
+
+struct CachedAudioInfo {
+    profile: Option<AcousticProfile>,
+    embedded_meta: Option<EmbeddedMetaCache>,
+    bpm: Option<f64>,
+    key: Option<String>,
+}
+
+fn publish_embedded_audio_meta(
+    catalog: &Catalog,
+    rev_id: &str,
+    meta: &EmbeddedMetaCache,
+    bpm: Option<f64>,
+    key: Option<&str>,
+) -> Result<()> {
+    let tag_pairs = meta.tag_pairs();
+    let mut meta_updates = Map::new();
+    for (k, v) in &tag_pairs {
+        meta_updates.insert(k.clone(), Value::String(v.clone()));
+    }
+    if let Some(bpm) = bpm {
+        meta_updates.insert("bpm".into(), json!(bpm));
+    }
+    if let Some(key) = key {
+        if !key.is_empty() {
+            meta_updates.insert("musical_key".into(), Value::String(key.to_string()));
+        }
+    }
+    merge_revision_metadata(catalog, rev_id, &meta_updates)?;
+
+    let mut tag_segs: Vec<(&'static str, String, String)> = Vec::new();
+    if !tag_pairs.is_empty() {
+        let summary = tag_pairs
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        tag_segs.push(("metadata", "tags".into(), summary));
+    }
+    for (idx, line) in meta.lyric_lines().into_iter().take(200).enumerate() {
+        tag_segs.push(("lyrics", format!("line:{}", idx + 1), line));
+    }
+    let inputs: Vec<SegmentInput<'_>> = tag_segs
+        .iter()
+        .map(|(k, l, s)| SegmentInput {
+            kind: k,
+            locator: l.as_str(),
+            summary: s.as_str(),
+            metadata_json: "{}",
+        })
+        .collect();
+    replace_segments_in_tx(catalog.conn(), rev_id, "reader.tags.v1", &inputs)?;
+    Ok(())
+}
+
 /// Reconcile a root on disk and run Milestone A readers (WAV/DSP, FLP, glTF, text).
 pub fn index_root_full(
     catalog: &Catalog,
@@ -388,6 +608,133 @@ pub fn index_root_full(
     let mut docs_indexed = 0usize;
     let mut edges_recorded = 0usize;
 
+    // Phase A: Identify live decodable audio files needing analysis (deduplicated by digest)
+    // and preload existing audio.v2 digest-cache hits so we never re-decode or re-query them.
+    let mut cached_audio: HashMap<String, CachedAudioInfo> = HashMap::new();
+    let mut seen_to_analyze: HashSet<String> = HashSet::new();
+    let mut to_analyze: Vec<(String, PathBuf)> = Vec::new();
+    for (_loc_id, _rev_id, relpath, ext, digest) in &live_items {
+        let ext_lower = ext.to_ascii_lowercase();
+        if matches!(ext_lower.as_str(), "mid" | "midi") || !is_decodable_audio_ext(&ext_lower) {
+            continue;
+        }
+        let Some(dig) = digest else {
+            continue;
+        };
+        if cached_audio.contains_key(dig) || seen_to_analyze.contains(dig) {
+            continue;
+        }
+        let rel_str = String::from_utf8_lossy(relpath);
+        let full_path = root.mount_path.join(rel_str.as_ref());
+        if !full_path.is_file() {
+            continue;
+        }
+        let existing = catalog.get_audio_features(dig)?;
+        let needs_analyze = existing
+            .as_ref()
+            .map(|af| af.recipe_version != "audio.v2" || af.semantic_vec.is_none())
+            .unwrap_or(true);
+        if let Some(af) = existing {
+            let profile = serde_json::from_str::<AcousticProfile>(&af.descriptors_json).ok();
+            let embedded_meta = parse_embedded_meta(&af.descriptors_json);
+            cached_audio.insert(
+                dig.clone(),
+                CachedAudioInfo {
+                    profile,
+                    embedded_meta,
+                    bpm: af.bpm,
+                    key: af.musical_key,
+                },
+            );
+        }
+        if needs_analyze {
+            seen_to_analyze.insert(dig.clone());
+            to_analyze.push((dig.clone(), full_path));
+        }
+    }
+
+    // Phase B: Run audio decode + peak pyramid + 90-d timbre + acoustic intel + JSON
+    // serialization in parallel across all CPU cores BEFORE opening the SQLite write tx.
+    let computed_audio: Vec<ComputedAudio> = if to_analyze.is_empty() {
+        Vec::new()
+    } else {
+        to_analyze
+            .into_par_iter()
+            .filter_map(|(dig, full_path)| {
+                let decoded = decode_audio_any(&full_path).ok()?;
+                let peaks = peak_pyramid(&decoded.mono);
+                let timbre = timbre_vector(&decoded.mono, decoded.info.sample_rate);
+                let intel = analyze_audio(
+                    &decoded.mono,
+                    decoded.info.sample_rate,
+                    decoded.stereo_width,
+                    decoded.info.duration_ms,
+                );
+                let final_bpm = decoded.meta.bpm.or(intel.bpm);
+                let final_key = decoded
+                    .meta
+                    .musical_key
+                    .clone()
+                    .or_else(|| intel.musical_key.clone());
+                let meta_cache = EmbeddedMetaCache::from_decoded(&decoded.meta);
+                let peaks_json = serde_json::to_string(&json!({
+                    "bars_64": peaks.bars_64,
+                    "bars_200": peaks.bars_200,
+                }))
+                .ok()?;
+                let mut descriptors_value = serde_json::to_value(&intel).ok()?;
+                if let Some(obj) = descriptors_value.as_object_mut() {
+                    obj.insert(
+                        "_embedded_meta".into(),
+                        serde_json::to_value(&meta_cache).ok()?,
+                    );
+                }
+                let descriptors_json = serde_json::to_string(&descriptors_value).ok()?;
+                let features = AudioFeatures {
+                    digest: dig,
+                    sample_rate: decoded.info.sample_rate,
+                    channels: decoded.info.channels,
+                    bit_depth: decoded.info.bit_depth,
+                    duration_ms: decoded.info.duration_ms,
+                    bpm: final_bpm,
+                    musical_key: final_key.clone(),
+                    loudness_lufs: Some(decoded.info.loudness_lufs_approx as f64),
+                    peaks_json,
+                    timbre_vec: Some(encode_timbre_bytes(&timbre.values)),
+                    semantic_vec: Some(encode_semantic_bytes(&intel.semantic_vec)),
+                    descriptors_json,
+                    recipe_version: "audio.v2".into(),
+                };
+                Some(ComputedAudio {
+                    features,
+                    profile: intel,
+                    meta_cache,
+                    final_bpm,
+                    final_key,
+                })
+            })
+            .collect()
+    };
+
+    // Phase C: Batch all per-root catalog metadata, features, segments, and edges
+    // inside a single SQLite transaction (rolls back automatically on error).
+    let tx = TxGuard::begin(catalog.conn())?;
+
+    for ca in computed_audio {
+        let dig = ca.features.digest.clone();
+        catalog.upsert_audio_features(&ca.features)?;
+        cached_audio.insert(
+            dig,
+            CachedAudioInfo {
+                profile: Some(ca.profile),
+                embedded_meta: Some(ca.meta_cache),
+                bpm: ca.final_bpm,
+                key: ca.final_key,
+            },
+        );
+        audio_analyzed += 1;
+    }
+
     for (_loc_id, rev_id, relpath, ext, digest) in &live_items {
         let rel_str = String::from_utf8_lossy(relpath).into_owned();
         let full_path = root.mount_path.join(&rel_str);
@@ -412,7 +759,8 @@ pub fn index_root_full(
             _ => "",
         };
         let split_name = split_identifier_words(&format!("{display_name} {rel_str}"));
-        let _ = catalog.replace_segments_for_recipe(
+        let _ = replace_segments_in_tx(
+            catalog.conn(),
             rev_id,
             "filename.v1",
             &[SegmentInput {
@@ -423,31 +771,96 @@ pub fn index_root_full(
             }],
         );
 
-        // 1. WAV decoding + peak pyramid + 90-d DSP timbre (deduplicated by content digest!)
-        if ext_lower == "wav" {
+        // 1. Universal audio decoding (all 18 extensions) + peaks + 90-d timbre +
+        //    real BPM/Key + physical acoustic intelligence + 32-d semantic vector + embedded tags/lyrics
+        if matches!(ext_lower.as_str(), "mid" | "midi") {
+            if let Ok(midi) = parse_midi_file(&full_path) {
+                let mut meta_updates = Map::new();
+                if let Some(bpm) = midi.bpm {
+                    meta_updates.insert("bpm".into(), json!(bpm));
+                }
+                if let Some(ref key) = midi.musical_key {
+                    meta_updates.insert("musical_key".into(), Value::String(key.clone()));
+                }
+                meta_updates.insert("midi_tracks".into(), json!(midi.track_count));
+                meta_updates.insert("midi_notes".into(), json!(midi.note_count));
+                if !midi.track_names.is_empty() {
+                    meta_updates.insert("track_names".into(), json!(midi.track_names));
+                }
+                if !midi.instruments.is_empty() {
+                    meta_updates.insert("instruments".into(), json!(midi.instruments));
+                }
+                let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
+
+                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
+                let mut summary_parts: Vec<String> = vec!["midi".into()];
+                if let Some(bpm) = midi.bpm {
+                    summary_parts.push(format!("{} bpm", bpm.round() as i64));
+                }
+                if let Some(ref key) = midi.musical_key {
+                    summary_parts.push(key.clone());
+                }
+                summary_parts.extend(midi.track_names.iter().cloned());
+                summary_parts.extend(midi.instruments.iter().cloned());
+                segs.push(("metadata", "midi".into(), summary_parts.join(" · ")));
+                for (idx, line) in midi.lyrics.iter().take(200).enumerate() {
+                    segs.push(("lyrics", format!("midi:line:{}", idx + 1), line.clone()));
+                }
+                let inputs: Vec<SegmentInput<'_>> = segs
+                    .iter()
+                    .map(|(k, l, s)| SegmentInput {
+                        kind: k,
+                        locator: l.as_str(),
+                        summary: s.as_str(),
+                        metadata_json: "{}",
+                    })
+                    .collect();
+                let _ = replace_segments_in_tx(catalog.conn(), rev_id, "reader.midi.v1", &inputs);
+                audio_analyzed += 1;
+            }
+        } else if is_decodable_audio_ext(&ext_lower) {
             if let Some(dig) = digest {
-                let already = catalog.get_audio_features(dig)?.is_some();
-                if !already {
-                    if let Ok(decoded) = decode_wav(&full_path) {
-                        let peaks = peak_pyramid(&decoded.mono);
-                        let timbre = timbre_vector(&decoded.mono, decoded.info.sample_rate);
-                        let peaks_json = serde_json::to_string(&json!({
-                            "bars_64": peaks.bars_64,
-                            "bars_200": peaks.bars_200,
-                        }))?;
-                        catalog.upsert_audio_features(&AudioFeatures {
-                            digest: dig.clone(),
-                            sample_rate: decoded.info.sample_rate,
-                            channels: decoded.info.channels,
-                            bit_depth: decoded.info.bit_depth,
-                            duration_ms: decoded.info.duration_ms,
-                            bpm: None,
-                            musical_key: None,
-                            loudness_lufs: Some(decoded.info.loudness_lufs_approx as f64),
-                            peaks_json,
-                            timbre_vec: Some(encode_timbre_bytes(&timbre.values)),
-                        })?;
-                        audio_analyzed += 1;
+                if let Some(info) = cached_audio.get(dig) {
+                    // Publish embedded tags & lyrics for EVERY live revision, including
+                    // digest-cache hits (e.g. byte-identical `.ogg` / `.oga` copies).
+                    if let Some(ref meta_cache) = info.embedded_meta {
+                        let _ = publish_embedded_audio_meta(
+                            catalog,
+                            rev_id,
+                            meta_cache,
+                            info.bpm,
+                            info.key.as_deref(),
+                        );
+                    }
+
+                    // Persist calibrated acoustic descriptor tags into FTS5 so lexical + semantic routes agree
+                    if let Some(ref prof) = info.profile {
+                        let mut desc_words: Vec<String> = prof
+                            .tags
+                            .iter()
+                            .filter(|t| t.score >= 0.40)
+                            .map(|t| t.label.clone())
+                            .collect();
+                        if let Some(bpm) = prof.bpm {
+                            desc_words.push(format!("{} bpm", bpm.round() as i64));
+                        }
+                        if let Some(ref key) = prof.musical_key {
+                            desc_words.push(key.clone());
+                        }
+                        if !desc_words.is_empty() {
+                            let summary = desc_words.join(" ");
+                            let _ = replace_segments_in_tx(
+                                catalog.conn(),
+                                rev_id,
+                                "audio.intel.v2",
+                                &[SegmentInput {
+                                    kind: "acoustic",
+                                    locator: "descriptors",
+                                    summary: &summary,
+                                    metadata_json: "{}",
+                                }],
+                            );
+                        }
                     }
                 }
             }
@@ -505,36 +918,56 @@ pub fn index_root_full(
             }
         }
 
-        // 4. Embedded audio tags & lyrics (ID3v2 for MP3, Vorbis comments for FLAC, RIFF INFO for WAV)
-        if matches!(ext_lower.as_str(), "mp3" | "flac" | "wav") {
-            if let Some((tag_fields, lyric_lines)) = extract_audio_tags(&full_path, &ext_lower) {
-                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
-                if !tag_fields.is_empty() {
-                    let summary = tag_fields
-                        .iter()
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    segs.push(("metadata", "tags".into(), summary));
-                    // Merge into revision metadata_json
-                    if let Ok(current_meta) = catalog.conn().query_row::<String, _, _>(
-                        "SELECT metadata_json FROM revision WHERE id = ?1",
-                        [rev_id],
-                        |r| r.get(0),
-                    ) {
-                        let mut map: Map<String, Value> =
-                            serde_json::from_str(&current_meta).unwrap_or_default();
-                        for (k, v) in &tag_fields {
-                            map.insert(k.clone(), Value::String(v.clone()));
-                        }
-                        let _ = catalog.conn().execute(
-                            "UPDATE revision SET metadata_json = ?1 WHERE id = ?2",
-                            params![serde_json::to_string(&map)?, rev_id],
-                        );
-                    }
+        // 4. Design & Image reader (PNG, JPEG, WebP, GIF, BMP, SVG, PSD layers & dominant palette)
+        if matches!(
+            ext_lower.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" | "psd"
+        ) {
+            if let Some(design) = extract_design(&full_path, &ext_lower) {
+                let mut meta_updates = Map::new();
+                if design.width > 0 && design.height > 0 {
+                    meta_updates.insert("width".into(), json!(design.width));
+                    meta_updates.insert("height".into(), json!(design.height));
+                    meta_updates.insert(
+                        "dimensions".into(),
+                        Value::String(format!("{} × {}", design.width, design.height)),
+                    );
                 }
-                for (idx, line) in lyric_lines.into_iter().take(200).enumerate() {
-                    segs.push(("lyrics", format!("line:{}", idx + 1), line));
+                if !design.color_mode.is_empty() {
+                    meta_updates.insert("color_mode".into(), Value::String(design.color_mode.clone()));
+                }
+                if !design.palette_hex.is_empty() {
+                    meta_updates.insert("palette".into(), json!(design.palette_hex));
+                }
+                if !design.color_names.is_empty() {
+                    meta_updates.insert("color_names".into(), json!(design.color_names));
+                }
+                if !design.layers.is_empty() {
+                    meta_updates.insert("layers".into(), json!(design.layers));
+                }
+                let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
+
+                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
+                if !design.color_names.is_empty() {
+                    segs.push((
+                        "palette",
+                        "colors".into(),
+                        design.color_names.join(" "),
+                    ));
+                }
+                for (i, layer) in design.layers.iter().take(128).enumerate() {
+                    segs.push((
+                        "layer",
+                        format!("layer:{}", i + 1),
+                        layer.name.clone(),
+                    ));
+                }
+                for (i, txt) in design.text_snippets.iter().take(128).enumerate() {
+                    segs.push((
+                        "text",
+                        format!("svg:{}", i + 1),
+                        txt.clone(),
+                    ));
                 }
                 if !segs.is_empty() {
                     let inputs: Vec<SegmentInput<'_>> = segs
@@ -546,12 +979,60 @@ pub fn index_root_full(
                             metadata_json: "{}",
                         })
                         .collect();
-                    let _ = catalog.replace_segments_for_recipe(rev_id, "reader.tags.v1", &inputs);
+                    let _ = replace_segments_in_tx(
+                        catalog.conn(),
+                        rev_id,
+                        "reader.design.v1",
+                        &inputs,
+                    );
                 }
             }
         }
 
-        // 5. Plain text / Markdown / Lyrics (.lrc, .srt, .vtt) documents (bounded read <= 256 KiB)
+        // 6. PDF document reader (pages, title/author, FlateDecode text, encryption detection)
+        if ext_lower == "pdf" {
+            if let Some(pdf) = extract_pdf(&full_path) {
+                let mut meta_updates = Map::new();
+                meta_updates.insert("page_count".into(), json!(pdf.page_count));
+                meta_updates.insert("encrypted".into(), json!(pdf.encrypted));
+                if let Some(ref t) = pdf.title {
+                    meta_updates.insert("title".into(), Value::String(t.clone()));
+                }
+                if let Some(ref a) = pdf.author {
+                    meta_updates.insert("author".into(), Value::String(a.clone()));
+                }
+                if !pdf.warnings.is_empty() {
+                    meta_updates.insert("warnings".into(), json!(pdf.warnings));
+                }
+                let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
+
+                let mut segs: Vec<(String, String)> = Vec::new();
+                if let Some(ref t) = pdf.title {
+                    segs.push(("meta:title".into(), t.clone()));
+                }
+                for p in &pdf.pages {
+                    let trimmed = p.text.trim();
+                    if !trimmed.is_empty() {
+                        segs.push((format!("page:{}", p.page_number), trimmed.to_string()));
+                    }
+                }
+                if !segs.is_empty() {
+                    let inputs: Vec<SegmentInput<'_>> = segs
+                        .iter()
+                        .map(|(loc, txt)| SegmentInput {
+                            kind: "text",
+                            locator: loc.as_str(),
+                            summary: txt.as_str(),
+                            metadata_json: "{}",
+                        })
+                        .collect();
+                    replace_segments_in_tx(catalog.conn(), rev_id, "reader.pdf.v1", &inputs)?;
+                    docs_indexed += 1;
+                }
+            }
+        }
+
+        // 7. Plain text / Markdown / Lyrics (.lrc, .srt, .vtt) documents (bounded read <= 256 KiB)
         if matches!(ext_lower.as_str(), "md" | "txt" | "lrc" | "srt" | "vtt") {
             if let Ok(bytes) = fs::read(&full_path) {
                 let slice = &bytes[..bytes.len().min(256 * 1024)];
@@ -584,12 +1065,14 @@ pub fn index_root_full(
                     })
                     .collect();
                 if !inputs.is_empty() {
-                    catalog.replace_segments_for_recipe(rev_id, "reader.text.v1", &inputs)?;
+                    replace_segments_in_tx(catalog.conn(), rev_id, "reader.text.v1", &inputs)?;
                     docs_indexed += 1;
                 }
             }
         }
     }
+
+    tx.commit()?;
 
     Ok(IndexSummary {
         scan: report,
@@ -599,6 +1082,29 @@ pub fn index_root_full(
         docs_indexed,
         edges_recorded,
     })
+}
+
+fn merge_revision_metadata(
+    catalog: &Catalog,
+    rev_id: &str,
+    updates: &Map<String, Value>,
+) -> Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let current_meta: String = catalog
+        .conn()
+        .prepare_cached("SELECT metadata_json FROM revision WHERE id = ?1")?
+        .query_row([rev_id], |r| r.get(0))?;
+    let mut map: Map<String, Value> = serde_json::from_str(&current_meta).unwrap_or_default();
+    for (k, v) in updates {
+        map.insert(k.clone(), v.clone());
+    }
+    catalog
+        .conn()
+        .prepare_cached("UPDATE revision SET metadata_json = ?1 WHERE id = ?2")?
+        .execute(params![serde_json::to_string(&map)?, rev_id])?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,13 +1184,15 @@ fn persist_reader_batch(
         })
         .collect();
     let recipe = format!("{origin}@{}", batch.reader_version);
-    catalog.replace_segments_for_recipe(rev_id, &recipe, &borrowed)?;
+    replace_segments_in_tx(catalog.conn(), rev_id, &recipe, &borrowed)?;
 
     // Replace reader-owned edges for this revision (preserve manual/exported_from edges!)
-    catalog.conn().execute(
-        "DELETE FROM edge WHERE src = ?1 AND origin = ?2 AND status = 'recorded' AND verb = 'references'",
-        params![rev_id, origin],
-    )?;
+    catalog
+        .conn()
+        .prepare_cached(
+            "DELETE FROM edge WHERE src = ?1 AND origin = ?2 AND status = 'recorded' AND verb = 'references'",
+        )?
+        .execute(params![rev_id, origin])?;
     for r in &batch.references {
         let resolved = resolve_candidate_location(rel_str, &r.raw, by_rel_lower, by_name_lower);
         let status = if r.uncertain { "inferred" } else { "recorded" };
@@ -739,255 +1247,4 @@ fn strip_lrc_timestamps(line: &str) -> String {
         }
     }
     rest.to_string()
-}
-
-fn read_prefix(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
-    Some(buf)
-}
-
-fn decode_id3_text(raw: &[u8]) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let enc = raw[0];
-    let body = &raw[1..];
-    match enc {
-        0 => body
-            .iter()
-            .take_while(|&&b| b != 0)
-            .map(|&b| b as char)
-            .collect::<String>(),
-        1 | 2 => {
-            let (le, data) = if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
-                (true, &body[2..])
-            } else if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
-                (false, &body[2..])
-            } else {
-                (enc == 1, body)
-            };
-            let u16s: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|c| {
-                    if le {
-                        u16::from_le_bytes([c[0], c[1]])
-                    } else {
-                        u16::from_be_bytes([c[0], c[1]])
-                    }
-                })
-                .take_while(|&u| u != 0)
-                .collect();
-            String::from_utf16_lossy(&u16s)
-        }
-        3 => String::from_utf8_lossy(body)
-            .trim_end_matches('\0')
-            .to_string(),
-        _ => String::from_utf8_lossy(raw)
-            .trim_end_matches('\0')
-            .to_string(),
-    }
-}
-
-fn extract_audio_tags(path: &Path, ext: &str) -> Option<(Vec<(String, String)>, Vec<String>)> {
-    let bytes = read_prefix(path, 256 * 1024)?;
-    let mut tags: Vec<(String, String)> = Vec::new();
-    let mut lyrics: Vec<String> = Vec::new();
-
-    if ext == "mp3" && bytes.len() > 10 && &bytes[0..3] == b"ID3" {
-        let ver = bytes[3];
-        let tag_size = (((bytes[6] & 0x7F) as usize) << 21)
-            | (((bytes[7] & 0x7F) as usize) << 14)
-            | (((bytes[8] & 0x7F) as usize) << 7)
-            | ((bytes[9] & 0x7F) as usize);
-        let end = (10 + tag_size).min(bytes.len());
-        let mut pos = 10;
-        while pos + 10 <= end {
-            let id = &bytes[pos..pos + 4];
-            if id[0] == 0 {
-                break;
-            }
-            let frame_size = if ver == 4 {
-                (((bytes[pos + 4] & 0x7F) as usize) << 21)
-                    | (((bytes[pos + 5] & 0x7F) as usize) << 14)
-                    | (((bytes[pos + 6] & 0x7F) as usize) << 7)
-                    | ((bytes[pos + 7] & 0x7F) as usize)
-            } else {
-                u32::from_be_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-                    as usize
-            };
-            pos += 10;
-            if frame_size == 0 || pos + frame_size > end {
-                break;
-            }
-            let body = &bytes[pos..pos + frame_size];
-            pos += frame_size;
-            match id {
-                b"TIT2" => {
-                    let v = decode_id3_text(body).trim().to_string();
-                    if !v.is_empty() {
-                        tags.push(("title".into(), v));
-                    }
-                }
-                b"TPE1" => {
-                    let v = decode_id3_text(body).trim().to_string();
-                    if !v.is_empty() {
-                        tags.push(("artist".into(), v));
-                    }
-                }
-                b"TALB" => {
-                    let v = decode_id3_text(body).trim().to_string();
-                    if !v.is_empty() {
-                        tags.push(("album".into(), v));
-                    }
-                }
-                b"TCON" => {
-                    let v = decode_id3_text(body).trim().to_string();
-                    if !v.is_empty() {
-                        tags.push(("genre".into(), v));
-                    }
-                }
-                b"USLT" | b"COMM" if body.len() > 4 => {
-                    // [encoding][3-byte lang][short desc\0][text]
-                    let enc = body[0];
-                    let rest = &body[4..];
-                    let text_start = if enc == 1 || enc == 2 {
-                        rest.chunks_exact(2)
-                            .position(|c| c == [0, 0])
-                            .map(|i| (i + 1) * 2)
-                            .unwrap_or(0)
-                    } else {
-                        rest.iter().position(|&b| b == 0).map(|i| i + 1).unwrap_or(0)
-                    };
-                    if text_start < rest.len() {
-                        let mut full = vec![enc];
-                        full.extend_from_slice(&rest[text_start..]);
-                        let txt = decode_id3_text(&full);
-                        for line in txt.lines() {
-                            let l = line.trim();
-                            if !l.is_empty() {
-                                lyrics.push(l.to_string());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    } else if ext == "flac" && bytes.len() > 8 && &bytes[0..4] == b"fLaC" {
-        let mut pos = 4;
-        while pos + 4 <= bytes.len() {
-            let header = bytes[pos];
-            let is_last = (header & 0x80) != 0;
-            let block_type = header & 0x7F;
-            let len = ((bytes[pos + 1] as usize) << 16)
-                | ((bytes[pos + 2] as usize) << 8)
-                | (bytes[pos + 3] as usize);
-            pos += 4;
-            if pos + len > bytes.len() {
-                break;
-            }
-            if block_type == 4 && len >= 8 {
-                // VORBIS_COMMENT
-                let blk = &bytes[pos..pos + len];
-                let vlen = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as usize;
-                let mut cpos = 4 + vlen;
-                if cpos + 4 <= blk.len() {
-                    let count =
-                        u32::from_le_bytes([blk[cpos], blk[cpos + 1], blk[cpos + 2], blk[cpos + 3]])
-                            as usize;
-                    cpos += 4;
-                    for _ in 0..count.min(128) {
-                        if cpos + 4 > blk.len() {
-                            break;
-                        }
-                        let clen = u32::from_le_bytes([
-                            blk[cpos],
-                            blk[cpos + 1],
-                            blk[cpos + 2],
-                            blk[cpos + 3],
-                        ]) as usize;
-                        cpos += 4;
-                        if cpos + clen > blk.len() {
-                            break;
-                        }
-                        let entry = String::from_utf8_lossy(&blk[cpos..cpos + clen]);
-                        cpos += clen;
-                        if let Some((k, v)) = entry.split_once('=') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vt = v.trim();
-                            if vt.is_empty() {
-                                continue;
-                            }
-                            if matches!(kl.as_str(), "lyrics" | "unsyncedlyrics" | "comment") {
-                                for line in vt.lines() {
-                                    let l = line.trim();
-                                    if !l.is_empty() {
-                                        lyrics.push(l.to_string());
-                                    }
-                                }
-                            } else if matches!(kl.as_str(), "title" | "artist" | "album" | "genre") {
-                                tags.push((kl, vt.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-            pos += len;
-            if is_last {
-                break;
-            }
-        }
-    } else if ext == "wav" && bytes.len() > 16 && &bytes[0..4] == b"RIFF" {
-        let mut pos = 12;
-        while pos + 8 <= bytes.len() {
-            let id = &bytes[pos..pos + 4];
-            let sz = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
-                as usize;
-            pos += 8;
-            if pos + sz > bytes.len() {
-                break;
-            }
-            if id == b"LIST" && sz >= 4 && &bytes[pos..pos + 4] == b"INFO" {
-                let mut ipos = pos + 4;
-                let iend = pos + sz;
-                while ipos + 8 <= iend {
-                    let tag = &bytes[ipos..ipos + 4];
-                    let tsz = u32::from_le_bytes([
-                        bytes[ipos + 4],
-                        bytes[ipos + 5],
-                        bytes[ipos + 6],
-                        bytes[ipos + 7],
-                    ]) as usize;
-                    ipos += 8;
-                    if ipos + tsz > iend {
-                        break;
-                    }
-                    let val = String::from_utf8_lossy(&bytes[ipos..ipos + tsz])
-                        .trim_end_matches('\0')
-                        .trim()
-                        .to_string();
-                    if !val.is_empty() {
-                        match tag {
-                            b"INAM" => tags.push(("title".into(), val)),
-                            b"IART" => tags.push(("artist".into(), val)),
-                            b"ICMT" => lyrics.push(val),
-                            _ => {}
-                        }
-                    }
-                    ipos += tsz + (tsz & 1);
-                }
-            }
-            pos += sz + (sz & 1);
-        }
-    }
-
-    if tags.is_empty() && lyrics.is_empty() {
-        None
-    } else {
-        Some((tags, lyrics))
-    }
 }

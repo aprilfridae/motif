@@ -1,6 +1,6 @@
 [package]
 name = "motif-desktop"
-version = "0.1.4"
+version = "0.1.5"
 description = "Motif local-first creative media catalog, provenance tracker, and search workspace"
 authors = ["Fridae Studios"]
 edition = "2021"

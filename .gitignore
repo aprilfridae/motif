@@ -12,6 +12,14 @@ apps/desktop/test-results/
 *.db-wal
 *.db-shm
 .DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.crt
+*.local.json
+secrets/
 __pycache__/
 *.pyc
 .pytest_cache/

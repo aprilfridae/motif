@@ -5,11 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Default sync server endpoints pointing at the developer's Motif host (`dockert1` LAN + Tailscale).
-pub const DEFAULT_SYNC_SERVERS: &[&str] = &[
-    "http://10.0.1.8:47291",
-    "http://100.92.6.31:47291",
-];
+/// Optional compile-time default sync server list (comma-separated URLs).
+/// Left empty in public builds; private builds can set `MOTIF_DEFAULT_SYNC_SERVERS`
+/// at build time or configure a sync host at runtime via Settings or `MOTIF_SYNC_SERVER`.
+pub const DEFAULT_SYNC_SERVERS_ENV: Option<&str> = option_env!("MOTIF_DEFAULT_SYNC_SERVERS");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
@@ -17,7 +16,7 @@ pub struct RuntimeConfig {
     pub auto_update: bool,
     #[serde(default = "default_channel")]
     pub update_channel: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_ui_sync_enabled")]
     pub ui_sync_enabled: bool,
     #[serde(default = "default_sync_servers")]
     pub sync_servers: Vec<String>,
@@ -27,34 +26,43 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_sync_enabled() -> bool {
+    !default_sync_servers().is_empty()
+}
+
 fn default_channel() -> String {
     "stable".to_string()
 }
 
 pub fn default_sync_servers() -> Vec<String> {
+    let mut list = Vec::new();
     if let Ok(env_url) = std::env::var("MOTIF_SYNC_SERVER") {
-        let trimmed = normalize_server_url(&env_url);
-        if !trimmed.is_empty() {
-            let mut list = vec![trimmed];
-            for s in DEFAULT_SYNC_SERVERS {
-                let norm = (*s).to_string();
-                if !list.contains(&norm) {
-                    list.push(norm);
-                }
+        for raw in env_url.split(',') {
+            let norm = normalize_server_url(raw);
+            if !norm.is_empty() && !list.contains(&norm) {
+                list.push(norm);
             }
-            return list;
         }
     }
-    DEFAULT_SYNC_SERVERS.iter().map(|s| (*s).to_string()).collect()
+    if let Some(baked) = DEFAULT_SYNC_SERVERS_ENV {
+        for raw in baked.split(',') {
+            let norm = normalize_server_url(raw);
+            if !norm.is_empty() && !list.contains(&norm) {
+                list.push(norm);
+            }
+        }
+    }
+    list
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let servers = default_sync_servers();
         Self {
             auto_update: true,
             update_channel: default_channel(),
-            ui_sync_enabled: true,
-            sync_servers: default_sync_servers(),
+            ui_sync_enabled: !servers.is_empty(),
+            sync_servers: servers,
         }
     }
 }

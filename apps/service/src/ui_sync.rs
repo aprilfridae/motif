@@ -920,7 +920,7 @@ mod tests {
         );
 
         let mut fetched = Vec::new();
-        let out = apply_manifest(&live, Some(&bundled), "dockert1", &remote, |rel| {
+        let out = apply_manifest(&live, Some(&bundled), "sync-host", &remote, |rel| {
             fetched.push(rel.to_string());
             fs::read(remote_dir.join(rel)).map_err(|e| e.to_string())
         })
@@ -944,7 +944,7 @@ mod tests {
             b"export const x=1;",
             2500,
         );
-        let out_css = apply_manifest(&live, Some(&bundled), "dockert1", &css_remote, |rel| {
+        let out_css = apply_manifest(&live, Some(&bundled), "sync-host", &css_remote, |rel| {
             fs::read(remote_dir.join(rel)).map_err(|e| e.to_string())
         })
         .unwrap();
@@ -961,14 +961,14 @@ mod tests {
 
         // Up-to-date and older skip
         assert_eq!(
-            apply_manifest(&live, Some(&bundled), "dockert1", &css_remote, |_| {
+            apply_manifest(&live, Some(&bundled), "sync-host", &css_remote, |_| {
                 panic!("should not fetch")
             })
             .unwrap(),
             SyncOutcome::UpToDate
         );
         assert_eq!(
-            apply_manifest(&live, Some(&bundled), "dockert1", &remote, |_| {
+            apply_manifest(&live, Some(&bundled), "sync-host", &remote, |_| {
                 panic!("should not fetch")
             })
             .unwrap(),
@@ -983,7 +983,7 @@ mod tests {
             b"export const x=1;",
             3000,
         );
-        let err = apply_manifest(&live, Some(&bundled), "dockert1", &bad_remote, |_| {
+        let err = apply_manifest(&live, Some(&bundled), "sync-host", &bad_remote, |_| {
             Ok(b"CORRUPTED".to_vec())
         })
         .unwrap_err();

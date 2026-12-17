@@ -32,7 +32,7 @@ export function Extensions() {
   const sync = status?.ui_sync ?? {};
   const ver = status?.version || u.current || "0.1.2";
   const ch = u.channel === "dev" ? "dev" : "stable";
-  const effectiveServer = serverDraft ?? sync.server_url ?? "http://10.0.1.8:47291";
+  const effectiveServer = serverDraft ?? sync.server_url ?? "";
 
   const updateTexts: Record<string, string> = {
     idle: `Version ${ver}`,
@@ -325,7 +325,7 @@ export function Extensions() {
                     <input
                       aria-label="Sync server address"
                       className="sync-url-input fill"
-                      placeholder="http://10.0.1.8:47291"
+                      placeholder="http://your-sync-host:47291"
                       value={effectiveServer}
                       onChange={(e) => setServerDraft(e.target.value)}
                     />

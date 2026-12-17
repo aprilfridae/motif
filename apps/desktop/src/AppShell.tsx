@@ -615,7 +615,10 @@ function App() {
 
   useEffect(() => {
     function keys(e: KeyboardEvent) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "k" || e.code === "Space")
+      ) {
         e.preventDefault();
         launch(true);
       }

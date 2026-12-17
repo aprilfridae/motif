@@ -1,9 +1,8 @@
 //! Cross-platform auto-updater for Motif Desktop (macOS, Windows, Linux).
 //!
 //! Adapted from Fridae's `update.rs` + `splash.rs`:
-//! - Checks both direct GitHub Releases (`aprilfridae/motif`) and the configured Sync Server
-//!   release proxy (`/api/v1/releases/latest` & `/api/v1/releases/dev`), so auto-update works
-//!   out-of-the-box even while `aprilfridae/motif` is a private repository.
+//! - Checks both direct GitHub Releases (`aprilfridae/motif`) and any configured Sync Server
+//!   release proxy (`/api/v1/releases/latest` & `/api/v1/releases/dev`).
 //! - Verifies exact byte size and SHA-256 checksum on every downloaded artifact before staging.
 //! - Self-installs on:
 //!   - macOS `.app` bundle via `Motif_universal.app.tar.gz` (`--apply-update` atomic `ditto` swap)
@@ -466,11 +465,11 @@ impl UpdateManager {
         Some(hex)
     }
 
-    // ------------------------------------------------------------------ Host release proxy (dockert1)
+    // ------------------------------------------------------------------ Host release proxy (sync host)
 
     /// `GET /api/v1/releases/latest` or `dev` on the sync host:
-    /// proxies authenticated GitHub releases (so private repos auto-update over LAN/Tailscale!)
-    /// and optionally serves files dropped in `<data_dir>/dev-releases/`.
+    /// proxies GitHub releases over LAN/VPN and optionally serves files dropped in
+    /// `<data_dir>/dev-releases/`.
     pub fn host_release_manifest(&self, channel: &str) -> Value {
         if channel == "dev" {
             let dir = self.dev_releases_dir();

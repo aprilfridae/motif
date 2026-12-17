@@ -99,8 +99,8 @@ test.beforeEach(async ({ page }) => {
             active: uiSyncEnabled,
             status: uiSyncEnabled ? "synced" : "idle",
             hash: "a1b2c3d4e5f60718",
-            source: "10.0.1.8:47291",
-            server_url: "http://10.0.1.8:47291",
+            source: "sync-host.local:47291",
+            server_url: "http://sync-host.local:47291",
           },
         },
       });
@@ -138,8 +138,8 @@ test.beforeEach(async ({ page }) => {
               active: uiSyncEnabled,
               status: uiSyncEnabled ? "synced" : "idle",
               hash: "a1b2c3d4e5f60718",
-              source: "10.0.1.8:47291",
-              server_url: "http://10.0.1.8:47291",
+              source: "sync-host.local:47291",
+              server_url: "http://sync-host.local:47291",
             },
             roots: [
               {
@@ -275,10 +275,14 @@ test("launcher restores focus on escape and opens a keyboard selection", async (
   await page.keyboard.press("Escape");
   await expect(input).toBeFocused();
   await page.keyboard.press("Control+k");
-  await expect(
-    page.getByRole("dialog").getByText("Horizon 0.wav"),
-  ).toBeVisible();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".pal-brand svg.motif-logo")).toBeVisible();
+  await expect(dialog.locator(".pal-b-list").getByText("Horizon 0.wav")).toBeVisible();
+  await expect(dialog.locator(".pal-preview h3")).toHaveText("Horizon 0.wav");
+  await expect(dialog.locator(".pal-preview")).toContainText("92");
+  await expect(dialog.locator(".pal-preview")).toContainText("North mix.flp");
   await page.keyboard.press("ArrowDown");
+  await expect(dialog.locator(".pal-preview h3")).toHaveText("Horizon 1.wav");
   await page.keyboard.press("Enter");
   await expect(page.locator("aside h2")).toHaveText("Horizon 1.wav");
 });

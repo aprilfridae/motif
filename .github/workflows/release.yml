@@ -93,6 +93,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MOTIF_DEFAULT_SYNC_SERVERS: ${{ secrets.MOTIF_DEFAULT_SYNC_SERVERS }}
         with:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag || github.ref_name }}

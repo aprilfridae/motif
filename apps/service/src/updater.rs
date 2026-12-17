@@ -522,13 +522,16 @@ impl UpdateManager {
             }
         }
 
-        let gh_endpoint = if channel == "dev" {
-            format!("repos/{UPDATE_REPO}/releases/tags/dev")
+        let raw_rel = if channel == "dev" {
+            self.fetch_github_json_via_gh_or_http(&format!("repos/{UPDATE_REPO}/releases/tags/dev"))
+                .or_else(|| {
+                    self.fetch_github_json_via_gh_or_http(&format!(
+                        "repos/{UPDATE_REPO}/releases/latest"
+                    ))
+                })
         } else {
-            format!("repos/{UPDATE_REPO}/releases/latest")
+            self.fetch_github_json_via_gh_or_http(&format!("repos/{UPDATE_REPO}/releases/latest"))
         };
-
-        let raw_rel = self.fetch_github_json_via_gh_or_http(&gh_endpoint);
         let Some(rel) = raw_rel else {
             return json!({ "ok": false, "error": "Could not load release metadata from GitHub." });
         };

@@ -681,33 +681,38 @@ impl UiSyncManager {
             }
         };
 
-        let mut last_err = String::new();
+        let mut errs: Vec<String> = Vec::new();
         for server in &servers {
             let base = server.trim_end_matches('/');
             let manifest_url = format!("{base}/api/v1/ui-sync/manifest");
             let resp = match client.get(&manifest_url).send() {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
-                    last_err = format!("{base} answered HTTP {}", r.status().as_u16());
+                    errs.push(format!("{base} HTTP {}", r.status().as_u16()));
                     continue;
                 }
                 Err(e) => {
-                    last_err = format!("{base}: {e}");
+                    let detail = std::error::Error::source(&e)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| e.to_string());
+                    errs.push(format!("{base}: {detail}"));
                     continue;
                 }
             };
             let manifest: Value = match resp.json() {
                 Ok(v) => v,
                 Err(e) => {
-                    last_err = format!("Invalid manifest from {base}: {e}");
+                    errs.push(format!("{base}: invalid manifest ({e})"));
                     continue;
                 }
             };
             if manifest["ok"].as_bool() != Some(true) {
-                last_err = manifest["error"]
-                    .as_str()
-                    .unwrap_or("Manifest not ready")
-                    .to_string();
+                errs.push(
+                    manifest["error"]
+                        .as_str()
+                        .unwrap_or("Manifest not ready")
+                        .to_string(),
+                );
                 continue;
             }
 
@@ -786,18 +791,19 @@ impl UiSyncManager {
                     return self.state();
                 }
                 Err(e) => {
-                    last_err = e;
+                    errs.push(e);
                     continue;
                 }
             }
         }
 
-        if !last_err.is_empty() {
+        if !errs.is_empty() {
+            let summary = errs.first().cloned().unwrap_or_default();
             let active = live_valid(&live, self.bundled_dir.as_deref()).is_some();
             self.with_state(|s| {
                 s["active"] = json!(active);
                 s["status"] = json!("offline");
-                s["error"] = json!(last_err.chars().take(180).collect::<String>());
+                s["error"] = json!(summary.chars().take(180).collect::<String>());
             });
         }
         self.state()

@@ -65,7 +65,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         entryFileNames: "assets/app.js",
-        chunkFileNames: "assets/chunks/[name]-[hash].js",
+        chunkFileNames: (chunk) =>
+          chunk.name === "AppShell"
+            ? "assets/app-shell.js"
+            : "assets/chunks/[name]-[hash].js",
         assetFileNames: (info) => {
           const name = info.names?.[0] ?? info.name ?? "";
           if (name.endsWith(".css")) return "assets/app.css";

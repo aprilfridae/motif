@@ -1,6 +1,8 @@
 /* Ported 1:1 from Fridae's ui/src/sidebar/SideHead.tsx to React.
    Motif logo and name centered between Back and Forward navigation buttons,
-   over Fridae's subtle seeded twinkling night-sky accent gradient. */
+   over Fridae's subtle seeded twinkling night-sky accent gradient.
+   On macOS desktop (Overlay titlebar), leaves exact 78px clearance on the left
+   for the native traffic lights centered at (16, 24) inside the 48px header. */
 import { MotifLogo, MotifMetaballLoader } from "./MotifBrand";
 
 function field(seed: number, n: number, big: number) {
@@ -22,7 +24,7 @@ const LAYERS = [field(7, 34, 3), field(101, 28, 2), field(4099, 12, 4)];
 
 function Sky() {
   return (
-    <div className="sky" aria-hidden="true">
+    <div className="sky" aria-hidden="true" data-tauri-drag-region>
       {LAYERS.map((shadow, i) => (
         <i key={i} className={"sky-s sky-s" + i} style={{ boxShadow: shadow }} />
       ))}
@@ -46,6 +48,11 @@ const Arrow = (d: string) => (
   </svg>
 );
 
+const isMacDesktop =
+  typeof window !== "undefined" &&
+  "__TAURI_INTERNALS__" in window &&
+  /Mac|Macintosh/i.test(navigator.platform || navigator.userAgent);
+
 export function SideHead({
   canBack,
   canForward,
@@ -63,48 +70,74 @@ export function SideHead({
   paused?: boolean;
   onBrandClick?: () => void;
 }) {
+  const backBtn = (
+    <button
+      type="button"
+      className="fr-icon sh-btn"
+      aria-label="Back"
+      title="Back (Alt+←)"
+      disabled={!canBack}
+      onClick={onBack}
+    >
+      {Arrow("M13 8H3.5M7.5 4 3.5 8l4 4")}
+    </button>
+  );
+  const fwdBtn = (
+    <button
+      type="button"
+      className="fr-icon sh-btn"
+      aria-label="Forward"
+      title="Forward (Alt+→)"
+      disabled={!canForward}
+      onClick={onForward}
+    >
+      {Arrow("M3 8h9.5M8.5 4l4 4-4 4")}
+    </button>
+  );
+  const brandBtn = (
+    <button
+      type="button"
+      className="brand"
+      onClick={onBrandClick}
+      title="Motif Library"
+    >
+      {busy ? (
+        <MotifMetaballLoader
+          size={22}
+          active
+          paused={paused}
+          label="Motif indexing"
+        />
+      ) : (
+        <MotifLogo size={21} />
+      )}
+      <span>motif</span>
+    </button>
+  );
+
   return (
-    <div className="side-head-wrap">
-      <div className="side-top">
+    <div className="side-head-wrap" data-tauri-drag-region>
+      <div
+        className={"side-top" + (isMacDesktop ? " mac" : "")}
+        data-tauri-drag-region
+      >
         <Sky />
-        <button
-          type="button"
-          className="fr-icon sh-btn"
-          aria-label="Back"
-          title="Back (Alt+←)"
-          disabled={!canBack}
-          onClick={onBack}
-        >
-          {Arrow("M13 8H3.5M7.5 4 3.5 8l4 4")}
-        </button>
-        <button
-          type="button"
-          className="brand"
-          onClick={onBrandClick}
-          title="Motif Library"
-        >
-          {busy ? (
-            <MotifMetaballLoader
-              size={22}
-              active
-              paused={paused}
-              label="Motif indexing"
-            />
-          ) : (
-            <MotifLogo size={21} />
-          )}
-          <span>motif</span>
-        </button>
-        <button
-          type="button"
-          className="fr-icon sh-btn"
-          aria-label="Forward"
-          title="Forward (Alt+→)"
-          disabled={!canForward}
-          onClick={onForward}
-        >
-          {Arrow("M3 8h9.5M8.5 4l4 4-4 4")}
-        </button>
+        {isMacDesktop ? (
+          <>
+            <span className="sh-lights" aria-hidden="true" data-tauri-drag-region />
+            {brandBtn}
+            <div className="sh-nav">
+              {backBtn}
+              {fwdBtn}
+            </div>
+          </>
+        ) : (
+          <>
+            {backBtn}
+            {brandBtn}
+            {fwdBtn}
+          </>
+        )}
       </div>
     </div>
   );

@@ -85,6 +85,8 @@ pub struct SearchItemDto {
     pub link_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,19 +558,31 @@ impl Broker {
             params.limit.min(500)
         };
 
-        // Determine candidate revision IDs + reasons
+        // Determine candidate revision IDs + reasons + matched lyric/text snippets
         let mut reasons_by_rev: HashMap<String, Vec<String>> = HashMap::new();
+        let mut excerpt_by_rev: HashMap<String, String> = HashMap::new();
         let mut ordered_revs: Vec<String> = Vec::new();
 
+        // Natural-language query understanding:
+        // Recognize conversational phrases like "oh the song where I went midnight" or simply "song".
+        let nl = analyze_natural_query(&parsed.terms);
+        let effective_terms: Vec<String> = if nl.content_terms.is_empty() {
+            parsed.terms.clone()
+        } else {
+            nl.content_terms.clone()
+        };
+        let pure_intent_query =
+            parsed.exact_phrases.is_empty() && nl.intent_kind.is_some() && nl.content_terms.is_empty();
+
         let has_text = !parsed.exact_phrases.is_empty() || !parsed.terms.is_empty();
-        if has_text {
+        if has_text && !pure_intent_query {
             let mut routes: Vec<RouteInput> = Vec::new();
             // Route 1: Exact path/stem/filename lookup
             let mut exact_hits = Vec::new();
             for q_lit in parsed
                 .exact_phrases
                 .iter()
-                .chain(parsed.terms.iter())
+                .chain(effective_terms.iter())
                 .chain(std::iter::once(&params.q))
             {
                 let trimmed = q_lit.trim().trim_matches('"');
@@ -597,15 +611,23 @@ impl Broker {
                 });
             }
 
-            // Route 2: FTS5 segment search (names + lyrics + document paragraphs + glTF/FLP nodes)
+            // Route 2: FTS5 segment search (names + lyrics + audio tags + document paragraphs + glTF/FLP nodes)
             let mut fts_hits = Vec::new();
+            let mut term_hit_counts: HashMap<String, usize> = HashMap::new();
             for phrase in &parsed.exact_phrases {
                 for hit in self.catalog.fts_search(phrase, &allowed, 100)? {
+                    if hit.locator.as_deref() != Some("path") {
+                        if let Some(ref snip) = hit.summary {
+                            excerpt_by_rev
+                                .entry(hit.revision_id.clone())
+                                .or_insert_with(|| snip.chars().take(180).collect());
+                        }
+                    }
                     fts_hits.push(RankedHit {
                         revision_id: hit.revision_id.clone(),
                         segment_id: hit.segment_id.map(|id| id.to_string()),
                         locator: hit.locator.map(Value::String),
-                        score: hit.score.map(|s| -s).unwrap_or(0.5),
+                        score: hit.score.map(|s| -s).unwrap_or(0.5) + 1.0,
                         reason: format!("phrase:{phrase}"),
                     });
                     reasons_by_rev
@@ -614,8 +636,20 @@ impl Broker {
                         .push(format!("phrase:{phrase}"));
                 }
             }
-            for term in &parsed.terms {
+            for term in &effective_terms {
+                let mut seen_for_term: HashSet<String> = HashSet::new();
+                // Exact FTS5 token + prefix match (`term*`)
                 for hit in self.catalog.fts_search(term, &allowed, 100)? {
+                    if seen_for_term.insert(hit.revision_id.clone()) {
+                        *term_hit_counts.entry(hit.revision_id.clone()).or_default() += 1;
+                    }
+                    if hit.locator.as_deref() != Some("path") {
+                        if let Some(ref snip) = hit.summary {
+                            excerpt_by_rev
+                                .entry(hit.revision_id.clone())
+                                .or_insert_with(|| snip.chars().take(180).collect());
+                        }
+                    }
                     fts_hits.push(RankedHit {
                         revision_id: hit.revision_id.clone(),
                         segment_id: hit.segment_id.map(|id| id.to_string()),
@@ -628,7 +662,7 @@ impl Broker {
                         .or_default()
                         .push(format!("match:{term}"));
                 }
-                // Substring filename fallback (for partial queries like "kick" matching "Kick_017.wav")
+                // Substring filename + path + lyric/segment fallback
                 let pattern = format!("%{}%", term.to_ascii_lowercase());
                 let mut stmt = self.catalog.conn().prepare(
                     "SELECT h.id FROM location l
@@ -643,11 +677,14 @@ impl Broker {
                         r.get::<_, String>(0)
                     })?;
                 for rev in rows.flatten() {
+                    if seen_for_term.insert(rev.clone()) {
+                        *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                    }
                     fts_hits.push(RankedHit {
                         revision_id: rev.clone(),
                         segment_id: None,
                         locator: None,
-                        score: 0.4,
+                        score: 0.45,
                         reason: format!("name:{term}"),
                     });
                     reasons_by_rev
@@ -655,7 +692,105 @@ impl Broker {
                         .or_default()
                         .push(format!("name:{term}"));
                 }
+                // Substring search inside segment text (lyrics, audio tags, document paragraphs)
+                let mut seg_stmt = self.catalog.conn().prepare(
+                    "SELECT s.rev, s.kind, s.summary FROM segment s
+                     JOIN live_head h ON h.id = s.rev
+                     JOIN location l ON l.id = h.loc
+                     WHERE l.root_id IN (SELECT value FROM json_each(?1))
+                       AND s.kind != 'name'
+                       AND lower(s.summary) LIKE ?2
+                     LIMIT 60",
+                )?;
+                let seg_rows = seg_stmt.query_map(
+                    params![serde_json::to_string(&allowed)?, pattern],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )?;
+                for (rev, seg_kind, summary) in seg_rows.flatten() {
+                    if seen_for_term.insert(rev.clone()) {
+                        *term_hit_counts.entry(rev.clone()).or_default() += 1;
+                    }
+                    excerpt_by_rev
+                        .entry(rev.clone())
+                        .or_insert_with(|| summary.chars().take(180).collect());
+                    fts_hits.push(RankedHit {
+                        revision_id: rev.clone(),
+                        segment_id: None,
+                        locator: None,
+                        score: 0.65,
+                        reason: format!("{seg_kind}:{term}"),
+                    });
+                    reasons_by_rev
+                        .entry(rev)
+                        .or_default()
+                        .push(format!("{seg_kind}:{term}"));
+                }
             }
+
+            // Boost multi-term coverage so items matching MORE words in a natural phrase rank first!
+            if effective_terms.len() > 1 {
+                for h in &mut fts_hits {
+                    let count = term_hit_counts.get(&h.revision_id).copied().unwrap_or(1);
+                    h.score += (count as f64) * 1.5;
+                }
+            }
+
+            // Route 3: Typo-tolerant fuzzy fallback across live names & segments when lexical hits are sparse
+            if fts_hits.len() < 8 && !effective_terms.is_empty() {
+                let mut fuzzy_hits = Vec::new();
+                let mut cand_stmt = self.catalog.conn().prepare(
+                    "SELECT h.id, l.search_key, l.kind, l.ext FROM live_head h
+                     JOIN location l ON l.id = h.loc
+                     WHERE l.root_id IN (SELECT value FROM json_each(?1))
+                     ORDER BY h.mtime_ns DESC LIMIT 600",
+                )?;
+                let cands = cand_stmt.query_map([serde_json::to_string(&allowed)?], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for (rev, skey, kind, ext) in cands.flatten() {
+                    let s = fuzzy_match_score(&skey, &effective_terms);
+                    if s >= 0.45 {
+                        let intent_boost = if nl.intent_kind.as_deref() == Some(kind.as_str())
+                            || (nl.intent_kind.as_deref() == Some("audio")
+                                && ext.eq_ignore_ascii_case("flp"))
+                        {
+                            0.35
+                        } else {
+                            0.0
+                        };
+                        fuzzy_hits.push(RankedHit {
+                            revision_id: rev.clone(),
+                            segment_id: None,
+                            locator: None,
+                            score: s + intent_boost,
+                            reason: "fuzzy".into(),
+                        });
+                        reasons_by_rev
+                            .entry(rev)
+                            .or_default()
+                            .push("fuzzy".into());
+                    }
+                }
+                if !fuzzy_hits.is_empty() {
+                    routes.push(RouteInput {
+                        name: "fuzzy".into(),
+                        weight: 0.7,
+                        hits: fuzzy_hits,
+                    });
+                }
+            }
+
             if !fts_hits.is_empty() {
                 routes.push(RouteInput {
                     name: "lexical".into(),
@@ -670,6 +805,7 @@ impl Broker {
             }
         } else {
             // Browse all live heads in authorized roots, most recently modified first
+            // (also handles pure media-intent queries like "song", "my beats", "3d models"!)
             let mut stmt = self.catalog.conn().prepare(
                 "SELECT h.id FROM live_head h
                  JOIN location l ON l.id = h.loc
@@ -681,6 +817,12 @@ impl Broker {
                 r.get::<_, String>(0)
             })?;
             for rev in rows.flatten() {
+                if let Some(ref label) = nl.intent_label {
+                    reasons_by_rev
+                        .entry(rev.clone())
+                        .or_default()
+                        .push(format!("intent:{label}"));
+                }
                 ordered_revs.push(rev);
             }
         }
@@ -696,7 +838,14 @@ impl Broker {
         let kind_filter = params
             .kind
             .clone()
-            .filter(|k| !k.is_empty() && k != "all" && k != "library");
+            .filter(|k| !k.is_empty() && k != "all" && k != "library")
+            .or_else(|| {
+                if pure_intent_query {
+                    nl.intent_kind.clone()
+                } else {
+                    None
+                }
+            });
 
         let mut excluded_unknown_bpm = 0usize;
         let mut filtered: Vec<SearchItemDto> = Vec::new();
@@ -712,6 +861,9 @@ impl Broker {
                     }
                 }
                 item.why = uniq;
+            }
+            if let Some(excerpt) = excerpt_by_rev.get(&rev_id) {
+                item.matched_excerpt = Some(excerpt.clone());
             }
 
             // Kind filter
@@ -1339,6 +1491,7 @@ impl Broker {
             preview_url,
             link_count: incoming_cnt + outgoing_cnt,
             similarity: None,
+            matched_excerpt: None,
         }))
     }
 
@@ -1410,5 +1563,155 @@ impl Broker {
             )
             .optional()?;
         Ok(row)
+    }
+}
+
+struct NaturalIntent {
+    intent_kind: Option<String>,
+    intent_label: Option<String>,
+    content_terms: Vec<String>,
+}
+
+fn analyze_natural_query(terms: &[String]) -> NaturalIntent {
+    const STOP: &[&str] = &[
+        "oh", "uh", "um", "hey", "the", "a", "an", "where", "when", "what", "which", "who",
+        "that", "this", "those", "these", "one", "with", "without", "about", "like", "went",
+        "go", "goes", "going", "say", "says", "said", "sing", "sings", "sang", "sung", "have",
+        "has", "had", "i", "im", "i'm", "you", "we", "they", "my", "me", "our", "your", "in",
+        "on", "at", "of", "to", "for", "from", "by", "is", "was", "are", "were", "be", "been",
+        "it", "its", "it's", "and", "or", "so", "some", "any", "all", "find", "show", "get",
+        "search", "look", "looking", "called", "named", "titled", "file", "files", "thing",
+        "stuff", "part", "line", "lyric", "lyrics",
+    ];
+
+    let mut intent_kind: Option<String> = None;
+    let mut intent_label: Option<String> = None;
+    let mut content_terms: Vec<String> = Vec::new();
+
+    for raw in terms {
+        let clean = raw
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        let detected = match clean.as_str() {
+            "song" | "songs" | "track" | "tracks" | "beat" | "beats" | "music" | "audio"
+            | "sound" | "sounds" | "sample" | "samples" | "loop" | "loops" | "vocal"
+            | "vocals" | "melody" | "melodies" | "stem" | "stems" | "flp" => {
+                Some(("audio", clean.as_str()))
+            }
+            "video" | "videos" | "clip" | "clips" | "movie" | "movies" | "footage" => {
+                Some(("video", clean.as_str()))
+            }
+            "image" | "images" | "photo" | "photos" | "pic" | "pics" | "picture" | "artwork"
+            | "cover" | "texture" | "textures" | "design" => Some(("design", clean.as_str())),
+            "3d" | "model" | "models" | "mesh" | "meshes" | "scene" | "scenes" | "blender" => {
+                Some(("3d", clean.as_str()))
+            }
+            "doc" | "docs" | "document" | "documents" | "note" | "notes" | "text" | "pdf" => {
+                Some(("document", clean.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((kind, lbl)) = detected {
+            if intent_kind.is_none() {
+                intent_kind = Some(kind.to_string());
+                intent_label = Some(lbl.to_string());
+            }
+            continue;
+        }
+        if STOP.contains(&clean.as_str()) {
+            continue;
+        }
+        content_terms.push(clean);
+    }
+
+    NaturalIntent {
+        intent_kind,
+        intent_label,
+        content_terms,
+    }
+}
+
+fn levenshtein_small(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.len().abs_diff(bc.len()) > 2 {
+        return 3;
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn fuzzy_match_score(haystack: &str, terms: &[String]) -> f64 {
+    let low = haystack.to_ascii_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut matched = 0.0f64;
+    for t in terms {
+        if low.contains(t.as_str()) {
+            matched += 1.0;
+            continue;
+        }
+        if t.len() >= 3 && words.iter().any(|w| w.starts_with(t.as_str())) {
+            matched += 0.85;
+            continue;
+        }
+        if t.len() >= 4
+            && words.iter().any(|w| {
+                let common_prefix = w
+                    .chars()
+                    .zip(t.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let max_len = w.len().max(t.len());
+                levenshtein_small(w, t.as_str()) <= if t.len() >= 6 { 2 } else { 1 }
+                    || (common_prefix >= 4 && common_prefix * 10 >= max_len * 6)
+            })
+        {
+            matched += 0.65;
+        }
+    }
+    if terms.is_empty() {
+        0.0
+    } else {
+        matched / (terms.len() as f64)
+    }
+}
+
+#[cfg(test)]
+mod nl_search_tests {
+    use super::*;
+
+    #[test]
+    fn natural_language_song_and_lyric_queries_work() {
+        let nl1 = analyze_natural_query(&["song".into()]);
+        assert_eq!(nl1.intent_kind.as_deref(), Some("audio"));
+        assert!(nl1.content_terms.is_empty());
+
+        let nl2 = analyze_natural_query(
+            &["oh", "the", "song", "where", "i", "went", "midnight", "rain"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(nl2.intent_kind.as_deref(), Some("audio"));
+        assert_eq!(nl2.content_terms, vec!["midnight", "rain"]);
+
+        assert!(fuzzy_match_score("Blue_Hour_Midnite.wav", &["midnight".into()]) >= 0.6);
     }
 }

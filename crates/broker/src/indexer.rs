@@ -32,7 +32,7 @@ pub fn classify_kind_from_path(relpath: &[u8]) -> &'static str {
         "gltf" | "glb" | "blend" | "usd" | "usda" | "usdc" | "obj" | "fbx" => "3d",
         "mp4" | "mov" | "mkv" | "webm" | "avi" => "video",
         "psd" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "svg" | "exr" => "design",
-        "pdf" | "md" | "txt" | "docx" | "pptx" | "xlsx" | "json" => "document",
+        "pdf" | "md" | "txt" | "lrc" | "srt" | "vtt" | "docx" | "pptx" | "xlsx" | "json" => "document",
         _ => "other",
     }
 }
@@ -396,18 +396,29 @@ pub fn index_root_full(
         }
         let ext_lower = ext.to_ascii_lowercase();
 
-        // Always index filename + stem as a searchable segment (idempotent per rev/recipe)
+        // Always index filename + split words + media-kind synonyms as a searchable segment
         let display_name = Path::new(&rel_str)
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| rel_str.clone());
+        let kind_str = classify_kind_from_path(relpath);
+        let kind_aliases = match kind_str {
+            "audio" => "song audio track music beat sound sample",
+            "project" => "song project beat track daw session",
+            "video" => "video clip movie footage",
+            "3d" => "3d model mesh scene",
+            "design" => "image photo design artwork cover texture",
+            "document" => "document text notes lyrics",
+            _ => "",
+        };
+        let split_name = split_identifier_words(&format!("{display_name} {rel_str}"));
         let _ = catalog.replace_segments_for_recipe(
             rev_id,
             "filename.v1",
             &[SegmentInput {
                 kind: "name",
                 locator: "path",
-                summary: &format!("{} {}", display_name, rel_str.replace(['/', '\\', '_', '-'], " ")),
+                summary: &format!("{display_name} {split_name} {kind_aliases}"),
                 metadata_json: "{}",
             }],
         );
@@ -494,22 +505,79 @@ pub fn index_root_full(
             }
         }
 
-        // 4. Plain text / Markdown documents (bounded read <= 256 KiB)
-        if ext_lower == "md" || ext_lower == "txt" {
+        // 4. Embedded audio tags & lyrics (ID3v2 for MP3, Vorbis comments for FLAC, RIFF INFO for WAV)
+        if matches!(ext_lower.as_str(), "mp3" | "flac" | "wav") {
+            if let Some((tag_fields, lyric_lines)) = extract_audio_tags(&full_path, &ext_lower) {
+                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
+                if !tag_fields.is_empty() {
+                    let summary = tag_fields
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    segs.push(("metadata", "tags".into(), summary));
+                    // Merge into revision metadata_json
+                    if let Ok(current_meta) = catalog.conn().query_row::<String, _, _>(
+                        "SELECT metadata_json FROM revision WHERE id = ?1",
+                        [rev_id],
+                        |r| r.get(0),
+                    ) {
+                        let mut map: Map<String, Value> =
+                            serde_json::from_str(&current_meta).unwrap_or_default();
+                        for (k, v) in &tag_fields {
+                            map.insert(k.clone(), Value::String(v.clone()));
+                        }
+                        let _ = catalog.conn().execute(
+                            "UPDATE revision SET metadata_json = ?1 WHERE id = ?2",
+                            params![serde_json::to_string(&map)?, rev_id],
+                        );
+                    }
+                }
+                for (idx, line) in lyric_lines.into_iter().take(200).enumerate() {
+                    segs.push(("lyrics", format!("line:{}", idx + 1), line));
+                }
+                if !segs.is_empty() {
+                    let inputs: Vec<SegmentInput<'_>> = segs
+                        .iter()
+                        .map(|(k, l, s)| SegmentInput {
+                            kind: k,
+                            locator: l.as_str(),
+                            summary: s.as_str(),
+                            metadata_json: "{}",
+                        })
+                        .collect();
+                    let _ = catalog.replace_segments_for_recipe(rev_id, "reader.tags.v1", &inputs);
+                }
+            }
+        }
+
+        // 5. Plain text / Markdown / Lyrics (.lrc, .srt, .vtt) documents (bounded read <= 256 KiB)
+        if matches!(ext_lower.as_str(), "md" | "txt" | "lrc" | "srt" | "vtt") {
             if let Ok(bytes) = fs::read(&full_path) {
                 let slice = &bytes[..bytes.len().min(256 * 1024)];
                 let text = String::from_utf8_lossy(slice);
+                let is_lyrics = matches!(ext_lower.as_str(), "lrc" | "srt" | "vtt");
                 let mut segs: Vec<(String, String)> = Vec::new();
-                for (idx, para) in text.split("\n\n").enumerate() {
-                    let trimmed = para.trim();
-                    if !trimmed.is_empty() {
-                        segs.push((format!("para:{}", idx + 1), trimmed.to_string()));
+                if is_lyrics {
+                    for (idx, line) in text.lines().enumerate() {
+                        let cleaned = strip_lrc_timestamps(line);
+                        if !cleaned.is_empty() && !cleaned.chars().all(|c| c.is_ascii_digit()) && !cleaned.contains("-->") {
+                            segs.push((format!("line:{}", idx + 1), cleaned));
+                        }
+                    }
+                } else {
+                    for (idx, para) in text.split("\n\n").enumerate() {
+                        let trimmed = para.trim();
+                        if !trimmed.is_empty() {
+                            segs.push((format!("para:{}", idx + 1), trimmed.to_string()));
+                        }
                     }
                 }
+                let seg_kind = if is_lyrics { "lyrics" } else { "text" };
                 let inputs: Vec<SegmentInput<'_>> = segs
                     .iter()
                     .map(|(loc, txt)| SegmentInput {
-                        kind: "text",
+                        kind: seg_kind,
                         locator: loc.as_str(),
                         summary: txt.as_str(),
                         metadata_json: "{}",
@@ -635,4 +703,291 @@ fn persist_reader_batch(
         *edges_recorded += 1;
     }
     Ok(())
+}
+
+fn split_identifier_words(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut prev: Option<char> = None;
+    for ch in s.chars() {
+        if matches!(ch, '/' | '\\' | '_' | '-' | '.' | '(' | ')' | '[' | ']') {
+            out.push(' ');
+            prev = Some(' ');
+            continue;
+        }
+        if let Some(p) = prev {
+            if p.is_ascii_lowercase() && ch.is_ascii_uppercase() {
+                out.push(' ');
+            } else if p.is_ascii_alphabetic() && ch.is_ascii_digit() {
+                out.push(' ');
+            } else if p.is_ascii_digit() && ch.is_ascii_alphabetic() {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+        prev = Some(ch);
+    }
+    out
+}
+
+fn strip_lrc_timestamps(line: &str) -> String {
+    let mut rest = line.trim();
+    while rest.starts_with('[') {
+        if let Some(end) = rest.find(']') {
+            rest = rest[end + 1..].trim();
+        } else {
+            break;
+        }
+    }
+    rest.to_string()
+}
+
+fn read_prefix(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn decode_id3_text(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let enc = raw[0];
+    let body = &raw[1..];
+    match enc {
+        0 => body
+            .iter()
+            .take_while(|&&b| b != 0)
+            .map(|&b| b as char)
+            .collect::<String>(),
+        1 | 2 => {
+            let (le, data) = if body.len() >= 2 && body[0] == 0xFF && body[1] == 0xFE {
+                (true, &body[2..])
+            } else if body.len() >= 2 && body[0] == 0xFE && body[1] == 0xFF {
+                (false, &body[2..])
+            } else {
+                (enc == 1, body)
+            };
+            let u16s: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|c| {
+                    if le {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .take_while(|&u| u != 0)
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
+        3 => String::from_utf8_lossy(body)
+            .trim_end_matches('\0')
+            .to_string(),
+        _ => String::from_utf8_lossy(raw)
+            .trim_end_matches('\0')
+            .to_string(),
+    }
+}
+
+fn extract_audio_tags(path: &Path, ext: &str) -> Option<(Vec<(String, String)>, Vec<String>)> {
+    let bytes = read_prefix(path, 256 * 1024)?;
+    let mut tags: Vec<(String, String)> = Vec::new();
+    let mut lyrics: Vec<String> = Vec::new();
+
+    if ext == "mp3" && bytes.len() > 10 && &bytes[0..3] == b"ID3" {
+        let ver = bytes[3];
+        let tag_size = (((bytes[6] & 0x7F) as usize) << 21)
+            | (((bytes[7] & 0x7F) as usize) << 14)
+            | (((bytes[8] & 0x7F) as usize) << 7)
+            | ((bytes[9] & 0x7F) as usize);
+        let end = (10 + tag_size).min(bytes.len());
+        let mut pos = 10;
+        while pos + 10 <= end {
+            let id = &bytes[pos..pos + 4];
+            if id[0] == 0 {
+                break;
+            }
+            let frame_size = if ver == 4 {
+                (((bytes[pos + 4] & 0x7F) as usize) << 21)
+                    | (((bytes[pos + 5] & 0x7F) as usize) << 14)
+                    | (((bytes[pos + 6] & 0x7F) as usize) << 7)
+                    | ((bytes[pos + 7] & 0x7F) as usize)
+            } else {
+                u32::from_be_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                    as usize
+            };
+            pos += 10;
+            if frame_size == 0 || pos + frame_size > end {
+                break;
+            }
+            let body = &bytes[pos..pos + frame_size];
+            pos += frame_size;
+            match id {
+                b"TIT2" => {
+                    let v = decode_id3_text(body).trim().to_string();
+                    if !v.is_empty() {
+                        tags.push(("title".into(), v));
+                    }
+                }
+                b"TPE1" => {
+                    let v = decode_id3_text(body).trim().to_string();
+                    if !v.is_empty() {
+                        tags.push(("artist".into(), v));
+                    }
+                }
+                b"TALB" => {
+                    let v = decode_id3_text(body).trim().to_string();
+                    if !v.is_empty() {
+                        tags.push(("album".into(), v));
+                    }
+                }
+                b"TCON" => {
+                    let v = decode_id3_text(body).trim().to_string();
+                    if !v.is_empty() {
+                        tags.push(("genre".into(), v));
+                    }
+                }
+                b"USLT" | b"COMM" if body.len() > 4 => {
+                    // [encoding][3-byte lang][short desc\0][text]
+                    let enc = body[0];
+                    let rest = &body[4..];
+                    let text_start = if enc == 1 || enc == 2 {
+                        rest.chunks_exact(2)
+                            .position(|c| c == [0, 0])
+                            .map(|i| (i + 1) * 2)
+                            .unwrap_or(0)
+                    } else {
+                        rest.iter().position(|&b| b == 0).map(|i| i + 1).unwrap_or(0)
+                    };
+                    if text_start < rest.len() {
+                        let mut full = vec![enc];
+                        full.extend_from_slice(&rest[text_start..]);
+                        let txt = decode_id3_text(&full);
+                        for line in txt.lines() {
+                            let l = line.trim();
+                            if !l.is_empty() {
+                                lyrics.push(l.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if ext == "flac" && bytes.len() > 8 && &bytes[0..4] == b"fLaC" {
+        let mut pos = 4;
+        while pos + 4 <= bytes.len() {
+            let header = bytes[pos];
+            let is_last = (header & 0x80) != 0;
+            let block_type = header & 0x7F;
+            let len = ((bytes[pos + 1] as usize) << 16)
+                | ((bytes[pos + 2] as usize) << 8)
+                | (bytes[pos + 3] as usize);
+            pos += 4;
+            if pos + len > bytes.len() {
+                break;
+            }
+            if block_type == 4 && len >= 8 {
+                // VORBIS_COMMENT
+                let blk = &bytes[pos..pos + len];
+                let vlen = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as usize;
+                let mut cpos = 4 + vlen;
+                if cpos + 4 <= blk.len() {
+                    let count =
+                        u32::from_le_bytes([blk[cpos], blk[cpos + 1], blk[cpos + 2], blk[cpos + 3]])
+                            as usize;
+                    cpos += 4;
+                    for _ in 0..count.min(128) {
+                        if cpos + 4 > blk.len() {
+                            break;
+                        }
+                        let clen = u32::from_le_bytes([
+                            blk[cpos],
+                            blk[cpos + 1],
+                            blk[cpos + 2],
+                            blk[cpos + 3],
+                        ]) as usize;
+                        cpos += 4;
+                        if cpos + clen > blk.len() {
+                            break;
+                        }
+                        let entry = String::from_utf8_lossy(&blk[cpos..cpos + clen]);
+                        cpos += clen;
+                        if let Some((k, v)) = entry.split_once('=') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vt = v.trim();
+                            if vt.is_empty() {
+                                continue;
+                            }
+                            if matches!(kl.as_str(), "lyrics" | "unsyncedlyrics" | "comment") {
+                                for line in vt.lines() {
+                                    let l = line.trim();
+                                    if !l.is_empty() {
+                                        lyrics.push(l.to_string());
+                                    }
+                                }
+                            } else if matches!(kl.as_str(), "title" | "artist" | "album" | "genre") {
+                                tags.push((kl, vt.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            pos += len;
+            if is_last {
+                break;
+            }
+        }
+    } else if ext == "wav" && bytes.len() > 16 && &bytes[0..4] == b"RIFF" {
+        let mut pos = 12;
+        while pos + 8 <= bytes.len() {
+            let id = &bytes[pos..pos + 4];
+            let sz = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+            pos += 8;
+            if pos + sz > bytes.len() {
+                break;
+            }
+            if id == b"LIST" && sz >= 4 && &bytes[pos..pos + 4] == b"INFO" {
+                let mut ipos = pos + 4;
+                let iend = pos + sz;
+                while ipos + 8 <= iend {
+                    let tag = &bytes[ipos..ipos + 4];
+                    let tsz = u32::from_le_bytes([
+                        bytes[ipos + 4],
+                        bytes[ipos + 5],
+                        bytes[ipos + 6],
+                        bytes[ipos + 7],
+                    ]) as usize;
+                    ipos += 8;
+                    if ipos + tsz > iend {
+                        break;
+                    }
+                    let val = String::from_utf8_lossy(&bytes[ipos..ipos + tsz])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string();
+                    if !val.is_empty() {
+                        match tag {
+                            b"INAM" => tags.push(("title".into(), val)),
+                            b"IART" => tags.push(("artist".into(), val)),
+                            b"ICMT" => lyrics.push(val),
+                            _ => {}
+                        }
+                    }
+                    ipos += tsz + (tsz & 1);
+                }
+            }
+            pos += sz + (sz & 1);
+        }
+    }
+
+    if tags.is_empty() && lyrics.is_empty() {
+        None
+    } else {
+        Some((tags, lyrics))
+    }
 }

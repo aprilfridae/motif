@@ -92,6 +92,7 @@ export type Item = {
   preview_url?: string;
   link_count: number;
   similarity?: number;
+  matched_excerpt?: string;
 };
 export type Edge = {
   id: string;
@@ -283,8 +284,28 @@ const kinds: Partial<Record<Panel, string>> = {
 const LIVE_VIEW_KEY = "motif_live_view_v1";
 const LIVE_HASH_KEY = "motif_ui_hash_v1";
 
+type HotSnapshot = {
+  view: Partial<View>;
+  settingsSection: SettingsSection;
+  storageSection: StorageSection;
+};
+
+function getMemSnapshot(): HotSnapshot | undefined {
+  return (window as unknown as { __MOTIF_HOT_STATE__?: HotSnapshot })
+    .__MOTIF_HOT_STATE__;
+}
+
+function setMemSnapshot(snap: HotSnapshot) {
+  (window as unknown as { __MOTIF_HOT_STATE__?: HotSnapshot }).__MOTIF_HOT_STATE__ =
+    snap;
+}
+
 function restoreSavedView(): View {
   try {
+    const mem = getMemSnapshot();
+    if (mem?.view) {
+      return { ...initial, ...mem.view };
+    }
     const raw = sessionStorage.getItem(LIVE_VIEW_KEY);
     if (!raw) return initial;
     sessionStorage.removeItem(LIVE_VIEW_KEY);
@@ -336,10 +357,12 @@ export function useStore() {
     [failure, fail] = useState("");
   const [linksView, setLinksView] = useState<LinksView>("map");
   const [linksQuery, setLinksQuery] = useState("");
-  const [storageSection, setStorageSection] =
-    useState<StorageSection>("overview");
-  const [settingsSection, setSettingsSection] =
-    useState<SettingsSection>("readers");
+  const [storageSection, setStorageSection] = useState<StorageSection>(
+    () => getMemSnapshot()?.storageSection ?? "overview",
+  );
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(
+    () => getMemSnapshot()?.settingsSection ?? "readers",
+  );
   const [catalogSummary, setCatalogSummary] = useState<Item[]>([]);
   const [suggestions, setSuggestions] = useState<LocalSuggestion[]>([]);
   const [enrolling, setEnrolling] = useState("");
@@ -352,54 +375,77 @@ export function useStore() {
   const reload = () => refresh((n) => n + 1);
   const viewRef = useRef(view);
   viewRef.current = view;
+  const secRef = useRef({ settingsSection, storageSection });
+  secRef.current = { settingsSection, storageSection };
 
-  // Real-time SSE stream for instant LAN UI sync (CSS hot-swap + zero-interruption reload)
-  // and live auto-update progress notifications — adapted from Fridae's `events.ts`.
+  // Real-time SSE stream for incremental LAN UI sync:
+  // 1) CSS-only edits hot-swap ONLY the stylesheet (0ms flicker, zero remount).
+  // 2) Component edits dynamically import `assets/app-shell.js?v=<hash>` and
+  //    re-render React in-place (preserving view, search, selection, and drawer state)
+  //    without unloading the document or flashing the WebView!
   useEffect(() => {
     let es: EventSource | null = null;
     let closed = false;
     let reloadTimer: number | undefined;
     let detachTyping: (() => void) | null = null;
 
-    const scheduleReload = (hash: string) => {
+    const applyUpdate = (hash: string) => {
       const key = hash || String(Date.now());
       try {
         if (sessionStorage.getItem(LIVE_HASH_KEY) === key) return;
       } catch {
         // ignore storage errors
       }
-      const fire = () => {
+      const fire = async () => {
         if (reloadTimer) clearTimeout(reloadTimer);
         if (detachTyping) {
           detachTyping();
           detachTyping = null;
         }
+        const cur = viewRef.current;
+        const snap = {
+          panel: cur.panel,
+          scope: cur.scope,
+          query: cur.query,
+          selection: cur.selection,
+          sort: cur.sort,
+          grid: cur.grid,
+        };
+        setMemSnapshot({
+          view: snap,
+          settingsSection: secRef.current.settingsSection,
+          storageSection: secRef.current.storageSection,
+        });
         try {
           sessionStorage.setItem(LIVE_HASH_KEY, key);
-          const cur = viewRef.current;
-          sessionStorage.setItem(
-            LIVE_VIEW_KEY,
-            JSON.stringify({
-              panel: cur.panel,
-              scope: cur.scope,
-              query: cur.query,
-              selection: cur.selection,
-              sort: cur.sort,
-              grid: cur.grid,
-            }),
-          );
+          sessionStorage.setItem(LIVE_VIEW_KEY, JSON.stringify(snap));
         } catch {
           // ignore
         }
+        // Always hot-swap stylesheet first
+        hotSwapAppCss(key);
+        // Try true in-place React shell hot-swap before ever falling back to reload
+        const swap = (
+          window as unknown as {
+            __MOTIF_HOT_SWAP__?: (h: string) => Promise<boolean>;
+          }
+        ).__MOTIF_HOT_SWAP__;
+        if (swap) {
+          const ok = await swap(key);
+          if (ok) {
+            notify("Updated Motif UI.");
+            return;
+          }
+        }
         notify("Updated Motif UI — reloading…");
-        window.setTimeout(() => window.location.reload(), 220);
+        window.setTimeout(() => window.location.reload(), 180);
       };
       const active = document.activeElement;
       const typing =
         active instanceof HTMLInputElement ||
         active instanceof HTMLTextAreaElement;
       if (!typing || !active.value.trim()) {
-        fire();
+        void fire();
         return;
       }
       if (detachTyping) {
@@ -408,9 +454,9 @@ export function useStore() {
       }
       const bump = () => {
         if (reloadTimer) clearTimeout(reloadTimer);
-        reloadTimer = window.setTimeout(fire, 2000);
+        reloadTimer = window.setTimeout(() => void fire(), 2000);
       };
-      const onBlur = () => fire();
+      const onBlur = () => void fire();
       active.addEventListener("input", bump);
       active.addEventListener("blur", onBlur);
       detachTyping = () => {
@@ -434,7 +480,7 @@ export function useStore() {
               reload();
               return;
             }
-            scheduleReload(hash);
+            applyUpdate(hash);
           } else if (msg.kind === "update_status" && msg.update) {
             setStatus((prev) =>
               prev ? { ...prev, update: msg.update } : prev,

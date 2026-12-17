@@ -4,6 +4,14 @@
    ui/src/sidebar/sidebar.css, ui/src/palette/palette.css, and settings.css.
    ============================================================================ */
 
+@font-face {
+  font-family: "Geist";
+  src: url("/fonts/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   color-scheme: dark;
   --bg: #0b0b0c;
@@ -57,7 +65,7 @@
   --t-fast: 120ms;
   --t-mid: 160ms;
   --t-slow: 220ms;
-  --sans: "Inter Variable", Inter, "Segoe UI Variable Text", system-ui, sans-serif;
+  --sans: "Geist", "Inter Variable", "Segoe UI Variable Text", system-ui, -apple-system, sans-serif;
   --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
 
   /* Compatibility aliases for existing Motif rules */
@@ -127,6 +135,7 @@
 }
 
 /* ---------- Fridae liquid-glass gliding row highlight (.slide-hi) ---------- */
+/* Ported verbatim from @fridae/ux src/preact/ui/slide.css */
 .slide-hi {
   position: absolute;
   z-index: 0;
@@ -138,8 +147,8 @@
   pointer-events: none;
   will-change: transform, height;
   --hl-fill: color-mix(in srgb, var(--text) 9%, transparent);
-  --hl-rim: color-mix(in srgb, var(--text) 11%, transparent);
-  --hl-glow: color-mix(in srgb, var(--text) 12%, transparent);
+  --hl-rim: var(--line);
+  --hl-glow: color-mix(in srgb, var(--text) 10%, transparent);
   --hl-lift: 0 1px 2px rgb(0 0 0 / 0.28), 0 6px 16px -10px rgb(0 0 0 / 0.7);
   background: var(--lg-sheen), var(--hl-fill);
   box-shadow: inset 0 0 0 1px var(--hl-rim), var(--hl-lift);
@@ -154,7 +163,7 @@
   opacity: var(--spd, 0);
 }
 .slide-hi.side-hi {
-  border-radius: 10px;
+  border-radius: var(--r-s);
 }
 
 /* ---------- Fridae SlideTabs / Segmented (.wg-tabs / .wg-tab-hi) ---------- */
@@ -479,8 +488,8 @@
     scale var(--t-fast) var(--ease),
     background-color var(--t-mid) ease;
 }
-.switch[aria-checked="true"] .sw-track { background: var(--accent); }
-.switch[aria-checked="true"] .knob { transform: translateX(12px); background: var(--bg); }
+.switch[aria-checked="true"] .sw-track { background: color-mix(in srgb, var(--text) 24%, transparent); }
+.switch[aria-checked="true"] .knob { transform: translateX(12px); background: var(--text); }
 .switch:active:not(:disabled) .knob { scale: 0.86; }
 
 /* Fridae icon button & pill button */
@@ -608,12 +617,94 @@
   color: var(--ico, var(--accent));
   background: color-mix(in srgb, var(--ico, var(--accent)) 16%, transparent);
 }
-.pal-ico.k-audio { --ico: #8cb9ff; }
+.pal-ico.k-audio { --ico: #5aa9e6; }
 .pal-ico.k-project { --ico: #e0a43a; }
 .pal-ico.k-3d { --ico: #9b8cf0; }
 .pal-ico.k-video { --ico: #5aa9e6; }
 .pal-ico.k-design { --ico: #3fbf8f; }
 .pal-ico.k-document { --ico: #b8b8c0; }
+.pal-ico.k-action { --ico: #ececed; }
+.pal-group + .pal-group { margin-top: 6px; }
+.pal-group h6 {
+  margin: 0;
+  padding: 8px 10px 4px;
+  font: 600 11.5px/16px var(--sans);
+  color: var(--dim);
+}
+.pal mark {
+  background: none;
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--main) 70%, transparent);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+}
+.pal-said {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: color-mix(in srgb, var(--text) 78%, var(--dim));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pal-row.on .pal-said {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.pal-where {
+  flex: none;
+  max-width: 28%;
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pal-play {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--r-s);
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.pal-play:hover,
+.pal-play.playing {
+  background: var(--press);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.pal-foot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--dim);
+}
+.pal-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.pal-none {
+  margin: 0;
+  padding: 24px 14px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--dim);
+}
 .pal-txt {
   flex: 1;
   min-width: 0;
@@ -732,6 +823,7 @@
   width: 28px;
   height: 28px;
   color: var(--side-dim);
+  -webkit-app-region: no-drag;
 }
 .sh-btn:hover:not(:disabled) {
   color: var(--side-ink) !important;
@@ -739,6 +831,29 @@
 .sh-btn:disabled {
   opacity: 0.34;
   pointer-events: none;
+}
+/* Exact Fridae macOS integrated titlebar layout (sidebar.css lines 296-303) */
+.side-top.mac {
+  display: grid;
+  grid-template-columns: minmax(78px, 1fr) auto minmax(max-content, 1fr);
+  gap: 0;
+  padding: 0 6px 0 0;
+}
+.side-top.mac > .brand {
+  padding: 0 8px;
+  -webkit-app-region: no-drag;
+}
+.side-top.mac > .sh-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  justify-self: end;
+  -webkit-app-region: no-drag;
+}
+.side-top.mac > .sh-lights {
+  display: block;
+  min-width: 78px;
+  height: 100%;
 }
 
 /* ---------- Sidebar morphing quick-search capsule (Fridae .sb-morph) ---------- */
@@ -806,7 +921,7 @@
 }
 .field.fr-composer .tap:active { transform: scale(0.97); }
 
-/* ---------- Motif Logo + Brand.ai Liquid Metaball Indexing/Loading Animation ---------- */
+/* ---------- Motif Logo + Brand.ai 12-Node Liquid Metaball Loader ---------- */
 .motif-logo {
   display: block;
   flex: none;
@@ -820,85 +935,8 @@
   flex: none;
   color: var(--text);
 }
-.mb-cluster {
-  transform-origin: 60px 60px;
-}
-.mb-node {
-  fill: currentColor;
-  transform-box: fill-box;
-  transform-origin: center;
-}
-
-/* Active indexing / loading: Brand.ai-inspired tri-lobe liquid bridging & coalescing */
-.mb-active .mb-cluster {
-  animation: mb-spin 11s cubic-bezier(0.42, 0.04, 0.58, 0.96) infinite;
-}
-.mb-active .mb-lobe-1 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite 0s; }
-.mb-active .mb-lobe-2 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite -0.86s; }
-.mb-active .mb-lobe-3 .mb-inner { animation: mb-in-pulse 2.6s var(--ease) infinite -1.73s; }
-
-.mb-active .mb-lobe-1 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite 0s; }
-.mb-active .mb-lobe-2 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.86s; }
-.mb-active .mb-lobe-3 .mb-outer { animation: mb-out-pulse 2.6s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.73s; }
-
-.mb-active .mb-lobe-1 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite 0s; }
-.mb-active .mb-lobe-2 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.96s; }
-.mb-active .mb-lobe-3 .mb-wing-l { animation: mb-wing-l 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.93s; }
-
-.mb-active .mb-lobe-1 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -0.25s; }
-.mb-active .mb-lobe-2 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -1.21s; }
-.mb-active .mb-lobe-3 .mb-wing-r { animation: mb-wing-r 2.9s cubic-bezier(0.42, 0, 0.24, 1) infinite -2.18s; }
-
-/* Idle 100% indexed: serene subtle liquid breathing */
-.mb-idle .mb-cluster {
-  animation: mb-spin 38s linear infinite;
-}
-.mb-idle .mb-outer {
-  animation: mb-breathe-out 4.8s ease-in-out infinite;
-}
-.mb-idle .mb-inner {
-  animation: mb-breathe-in 4.8s ease-in-out infinite;
-}
-
-/* Paused: calm static mark */
-.mb-paused .mb-cluster,
-.mb-paused .mb-node {
-  animation: none !important;
+.mb-paused {
   opacity: 0.55;
-}
-
-@keyframes mb-spin {
-  0% { transform: rotate(0deg); }
-  50% { transform: rotate(180deg); }
-  100% { transform: rotate(360deg); }
-}
-@keyframes mb-in-pulse {
-  0%, 100% { transform: translate(0px, 0px) scale(1); }
-  45% { transform: translate(0px, -6px) scale(1.12); }
-  75% { transform: translate(0px, 5px) scale(0.92); }
-}
-@keyframes mb-out-pulse {
-  0%, 100% { transform: translate(0px, 0px) scale(1); }
-  42% { transform: translate(0px, 8px) scale(1.08); }
-  78% { transform: translate(0px, -4px) scale(0.94); }
-}
-@keyframes mb-wing-l {
-  0%, 100% { transform: translate(0px, 0px) scale(1); }
-  38% { transform: translate(7px, -4px) scale(1.08); }
-  72% { transform: translate(-6px, 5px) scale(0.88); }
-}
-@keyframes mb-wing-r {
-  0%, 100% { transform: translate(0px, 0px) scale(1); }
-  38% { transform: translate(-7px, -4px) scale(1.08); }
-  72% { transform: translate(6px, 5px) scale(0.88); }
-}
-@keyframes mb-breathe-out {
-  0%, 100% { transform: translate(0px, 0px); }
-  50% { transform: translate(0px, 3px); }
-}
-@keyframes mb-breathe-in {
-  0%, 100% { transform: translate(0px, 0px); }
-  50% { transform: translate(0px, -2px); }
 }
 
 /* Indexing hero card with metaball stage */

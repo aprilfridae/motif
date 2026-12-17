@@ -46,7 +46,7 @@
     "shortDescription": "Local-first creative asset catalog and provenance tracker",
     "longDescription": "Motif indexes audio, FL Studio projects, glTF 3D scenes, video, and design assets locally with fast exact search, waveform audition, timbre similarity, and backlink graphs.",
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "13.4"
     },
     "linux": {
       "deb": {

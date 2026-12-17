@@ -60,14 +60,14 @@ pub fn safe_ui_rel(rel: &str) -> bool {
     let allowed_asset_ext = |s: &str| {
         let low = s.to_ascii_lowercase();
         [
-            ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff", ".woff2", ".ttf",
-            ".ico", ".wasm",
+            ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".woff", ".woff2",
+            ".ttf", ".ico", ".wasm",
         ]
         .iter()
         .any(|ext| low.ends_with(ext))
     };
     if let Some(seg) = rel.strip_prefix("assets/chunks/") {
-        return seg.ends_with(".js") && valid_seg(seg);
+        return (seg.ends_with(".js") || seg.ends_with(".mjs")) && valid_seg(seg);
     }
     if let Some(seg) = rel.strip_prefix("assets/") {
         return !seg.contains('/') && valid_seg(seg) && allowed_asset_ext(seg);

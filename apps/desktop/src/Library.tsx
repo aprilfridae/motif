@@ -20,6 +20,9 @@ import {
   available,
   preview,
   isAudio,
+  isPdf,
+  isVideo,
+  videoUrl,
   size,
   clock,
   type Item,
@@ -38,8 +41,11 @@ export function Preview({
 }) {
   const src = preview(item),
     [broken, set] = useState("");
+  const [videoBroken, setVideoBroken] = useState(false);
   const ext = item.ext.toLowerCase().replace(/^\./, "");
   const model = ["glb", "gltf", "blend"].includes(ext) || item.kind === "3d";
+  const video = isVideo(item);
+  const pdf = isPdf(item);
   const Icon =
     ext === "flp"
       ? FileMusic
@@ -47,14 +53,70 @@ export function Preview({
         ? Box
         : isAudio(item)
           ? AudioLines
-          : item.kind === "video"
+          : video
             ? Film
             : ["image", "design"].includes(item.kind)
               ? Layers
               : FileText;
+  useEffect(() => {
+    set("");
+    setVideoBroken(false);
+  }, [item.revision_id]);
+  const meta = item.metadata ?? {};
+  const videoSrc = video ? preview(item) || videoUrl(item) : "";
+  const durationMs = Number(meta.duration_ms);
+  const pageCount = Number(meta.page_count);
+  const stamp = video
+    ? Number.isFinite(durationMs) && durationMs > 0
+      ? clock(durationMs / 1000)
+      : ext.toUpperCase() || "MP4"
+    : pdf
+      ? Number.isFinite(pageCount) && pageCount > 0
+        ? `${pageCount}p`
+        : "PDF"
+      : item.audio
+        ? clock(item.audio.duration_ms / 1000)
+        : model
+          ? "3D · " + ext.toUpperCase()
+          : ext.toUpperCase();
   return (
     <div className="img">
-      {item.audio ? (
+      {video ? (
+        videoSrc && available(item) && !videoBroken ? (
+          <>
+            <video
+              className="thumb-video"
+              muted
+              preload="metadata"
+              playsInline
+              src={videoSrc + "#t=0.5"}
+              onError={() => setVideoBroken(true)}
+              onLoadedMetadata={(e) => {
+                try {
+                  e.currentTarget.currentTime = 0.5;
+                } catch {
+                  // ignore seek errors on very short clips
+                }
+              }}
+            />
+            <span className="play-stamp" aria-hidden="true">
+              <Play />
+            </span>
+          </>
+        ) : (
+          <Film className="art" />
+        )
+      ) : pdf ? (
+        <div className="doc-card-thumb" aria-hidden="true">
+          <div className="doc-card-sheet">
+            <span className="doc-card-label">PDF</span>
+            <i />
+            <i />
+            <i />
+            <i />
+          </div>
+        </div>
+      ) : item.audio ? (
         <Wave peaks={item.audio.peaks_64} />
       ) : src && src !== broken && !wire && !isAudio(item) ? (
         <img src={src} alt="" onError={() => set(src)} />
@@ -79,13 +141,7 @@ export function Preview({
       ) : (
         <Icon className="art" />
       )}
-      <span className="stamp">
-        {item.audio
-          ? clock(item.audio.duration_ms / 1000)
-          : model
-            ? "3D · " + ext.toUpperCase()
-            : ext.toUpperCase()}
-      </span>
+      <span className="stamp">{stamp}</span>
       {!available(item) && (
         <small className="offline">
           {item.availability === "missing" ? "Missing" : "Offline"}
@@ -183,6 +239,7 @@ export function Library() {
         e.altKey ||
         e.ctrlKey ||
         e.metaKey ||
+        e.defaultPrevented ||
         document.querySelector("dialog[open]") ||
         (e.target as Element)?.closest(
           "input,textarea,select,button:not([data-result])",
@@ -193,6 +250,13 @@ export function Library() {
         e.preventDefault();
         if (!e.repeat)
           document.querySelector<HTMLButtonElement>("[data-play]")?.click();
+      }
+      if (e.code === "Space" && item && isVideo(item)) {
+        e.preventDefault();
+        if (!e.repeat)
+          document
+            .querySelector<HTMLButtonElement>("[data-video-play]")
+            ?.click();
       }
       if (!["ArrowDown", "ArrowUp"].includes(e.key) || !items.length) return;
       e.preventDefault();

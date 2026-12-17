@@ -2,9 +2,16 @@
 //! (`reader-flp`, `reader-gltf`, `query::wav`/`dsp`, text docs) with content-digest
 //! caching for audio derivatives and conservative reference resolution.
 
-use crate::media_readers::{extract_design, extract_pdf};
+use crate::media_readers::{extract_design, extract_pdf, extract_video};
 use crate::Result;
-use catalog::{AudioFeatures, Catalog, EdgeInput, EntryInput, FileStat, ObserveAction, SegmentInput};
+use catalog::{
+    AudioFeatures, Catalog, EdgeInput, EntryInput, FileStat, NeuralEmbedding, ObserveAction,
+    SegmentInput,
+};
+use neural::{
+    encode_vec_bytes as encode_neural_bytes, encode_vec_bytes_768, ClapEngine, GemmaEngine,
+    NeuralTag, CLAP_DIM, CLAP_SPACE_ID, GEMMA_DIM, GEMMA_SPACE_ID,
+};
 use query::{
     analyze_audio, decode_audio_any, encode_semantic_bytes, is_decodable_audio_ext,
     is_supported_audio_ext, parse_midi_file, peak_pyramid, timbre_vector, AcousticProfile,
@@ -36,7 +43,7 @@ pub fn classify_kind_from_path(relpath: &[u8]) -> &'static str {
         e if is_supported_audio_ext(e) => "audio",
         "flp" | "prproj" | "als" | "rpp" => "project",
         "gltf" | "glb" | "blend" | "usd" | "usda" | "usdc" | "obj" | "fbx" => "3d",
-        "mp4" | "mov" | "mkv" | "webm" | "avi" => "video",
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "ogv" => "video",
         "psd" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "svg" | "exr" | "gif" | "bmp" => {
             "design"
         }
@@ -408,12 +415,21 @@ impl EmbeddedMetaCache {
 struct DescriptorsEnvelope {
     #[serde(default, rename = "_embedded_meta")]
     embedded_meta: Option<EmbeddedMetaCache>,
+    #[serde(default, rename = "_neural_tags")]
+    neural_tags: Vec<NeuralTag>,
 }
 
 fn parse_embedded_meta(descriptors_json: &str) -> Option<EmbeddedMetaCache> {
     serde_json::from_str::<DescriptorsEnvelope>(descriptors_json)
         .ok()
         .and_then(|env| env.embedded_meta)
+}
+
+fn parse_neural_tags(descriptors_json: &str) -> Vec<NeuralTag> {
+    serde_json::from_str::<DescriptorsEnvelope>(descriptors_json)
+        .ok()
+        .map(|env| env.neural_tags)
+        .unwrap_or_default()
 }
 
 struct TxGuard<'a> {
@@ -478,11 +494,14 @@ struct ComputedAudio {
     meta_cache: EmbeddedMetaCache,
     final_bpm: Option<f64>,
     final_key: Option<String>,
+    neural_windows: Vec<NeuralEmbedding>,
+    neural_tags: Vec<NeuralTag>,
 }
 
 struct CachedAudioInfo {
     profile: Option<AcousticProfile>,
     embedded_meta: Option<EmbeddedMetaCache>,
+    neural_tags: Vec<NeuralTag>,
     bpm: Option<f64>,
     key: Option<String>,
 }
@@ -540,6 +559,18 @@ pub fn index_root_full(
     root_id: &str,
     probe: &dyn VolumeProbe,
     policy: &ScanPolicy,
+) -> Result<IndexSummary> {
+    index_root_full_with_neural(catalog, root_id, probe, policy, None, None)
+}
+
+/// Reconcile a root on disk and run readers + optional native CLAP & EmbeddingGemma 2 embeddings.
+pub fn index_root_full_with_neural(
+    catalog: &Catalog,
+    root_id: &str,
+    probe: &dyn VolumeProbe,
+    policy: &ScanPolicy,
+    clap: Option<&ClapEngine>,
+    gemma: Option<&GemmaEngine>,
 ) -> Result<IndexSummary> {
     let sink = CatalogWatchSink::new(catalog);
     let root = sink.get_root(root_id)?;
@@ -630,18 +661,26 @@ pub fn index_root_full(
             continue;
         }
         let existing = catalog.get_audio_features(dig)?;
+        let missing_neural = clap
+            .is_some()
+            && !catalog
+                .has_neural_embedding(dig, CLAP_SPACE_ID)
+                .unwrap_or(false);
         let needs_analyze = existing
             .as_ref()
             .map(|af| af.recipe_version != "audio.v2" || af.semantic_vec.is_none())
-            .unwrap_or(true);
+            .unwrap_or(true)
+            || missing_neural;
         if let Some(af) = existing {
             let profile = serde_json::from_str::<AcousticProfile>(&af.descriptors_json).ok();
             let embedded_meta = parse_embedded_meta(&af.descriptors_json);
+            let neural_tags = parse_neural_tags(&af.descriptors_json);
             cached_audio.insert(
                 dig.clone(),
                 CachedAudioInfo {
                     profile,
                     embedded_meta,
+                    neural_tags,
                     bpm: af.bpm,
                     key: af.musical_key,
                 },
@@ -653,8 +692,8 @@ pub fn index_root_full(
         }
     }
 
-    // Phase B: Run audio decode + peak pyramid + 90-d timbre + acoustic intel + JSON
-    // serialization in parallel across all CPU cores BEFORE opening the SQLite write tx.
+    // Phase B: Run audio decode + peak pyramid + 90-d timbre + acoustic intel + real CLAP
+    // 512-d neural embeddings in parallel across CPU cores BEFORE opening the SQLite write tx.
     let computed_audio: Vec<ComputedAudio> = if to_analyze.is_empty() {
         Vec::new()
     } else {
@@ -670,6 +709,29 @@ pub fn index_root_full(
                     decoded.stereo_width,
                     decoded.info.duration_ms,
                 );
+                let (neural_windows, neural_tags) = if let Some(engine) = clap {
+                    match engine.encode_audio_windows(&decoded.mono, decoded.info.sample_rate) {
+                        Ok(wins) => {
+                            let tags = engine.tag_windows(&wins, 6);
+                            let rows = wins
+                                .into_iter()
+                                .map(|w| NeuralEmbedding {
+                                    digest: dig.clone(),
+                                    space_id: CLAP_SPACE_ID.into(),
+                                    window_idx: w.window_idx,
+                                    start_ms: w.start_ms,
+                                    end_ms: w.end_ms,
+                                    dim: CLAP_DIM,
+                                    vec: encode_neural_bytes(&w.vec),
+                                })
+                                .collect();
+                            (rows, tags)
+                        }
+                        Err(_) => (Vec::new(), Vec::new()),
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let final_bpm = decoded.meta.bpm.or(intel.bpm);
                 let final_key = decoded
                     .meta
@@ -688,6 +750,12 @@ pub fn index_root_full(
                         "_embedded_meta".into(),
                         serde_json::to_value(&meta_cache).ok()?,
                     );
+                    if !neural_tags.is_empty() {
+                        obj.insert(
+                            "_neural_tags".into(),
+                            serde_json::to_value(&neural_tags).ok()?,
+                        );
+                    }
                 }
                 let descriptors_json = serde_json::to_string(&descriptors_value).ok()?;
                 let features = AudioFeatures {
@@ -711,6 +779,8 @@ pub fn index_root_full(
                     meta_cache,
                     final_bpm,
                     final_key,
+                    neural_windows,
+                    neural_tags,
                 })
             })
             .collect()
@@ -723,11 +793,15 @@ pub fn index_root_full(
     for ca in computed_audio {
         let dig = ca.features.digest.clone();
         catalog.upsert_audio_features(&ca.features)?;
+        if !ca.neural_windows.is_empty() {
+            catalog.upsert_neural_embeddings(&dig, CLAP_SPACE_ID, &ca.neural_windows)?;
+        }
         cached_audio.insert(
             dig,
             CachedAudioInfo {
                 profile: Some(ca.profile),
                 embedded_meta: Some(ca.meta_cache),
+                neural_tags: ca.neural_tags,
                 bpm: ca.final_bpm,
                 key: ca.final_key,
             },
@@ -862,6 +936,27 @@ pub fn index_root_full(
                             );
                         }
                     }
+
+                    // Publish zero-shot CLAP neural tags into a dedicated segment
+                    if !info.neural_tags.is_empty() {
+                        let summary = info
+                            .neural_tags
+                            .iter()
+                            .map(|t| t.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let _ = replace_segments_in_tx(
+                            catalog.conn(),
+                            rev_id,
+                            "clap.v1",
+                            &[SegmentInput {
+                                kind: "neural",
+                                locator: "clap",
+                                summary: &summary,
+                                metadata_json: "{}",
+                            }],
+                        );
+                    }
                 }
             }
         }
@@ -989,38 +1084,77 @@ pub fn index_root_full(
             }
         }
 
-        // 6. PDF document reader (pages, title/author, FlateDecode text, encryption detection)
+        // 5. Video container metadata reader (MP4/MOV/WebM/MKV, bounded seek-only parsing)
+        if matches!(
+            ext_lower.as_str(),
+            "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogv"
+        ) {
+            if let Some(video) = extract_video(&full_path, &ext_lower) {
+                let mut meta_updates = Map::new();
+                meta_updates.insert("duration_ms".into(), json!(video.duration_ms));
+                meta_updates.insert("width".into(), json!(video.width));
+                meta_updates.insert("height".into(), json!(video.height));
+                let resolution = match (video.width, video.height) {
+                    (Some(width), Some(height)) => Value::String(format!("{width} × {height}")),
+                    _ => Value::Null,
+                };
+                meta_updates.insert("resolution".into(), resolution);
+                meta_updates.insert("video_codec".into(), json!(video.video_codec));
+                meta_updates.insert("audio_codec".into(), json!(video.audio_codec));
+                meta_updates.insert(
+                    "container".into(),
+                    Value::String(video.container.clone()),
+                );
+                meta_updates.insert("title".into(), json!(video.title));
+                meta_updates.insert(
+                    "playable_in_browser".into(),
+                    json!(video.playable_in_browser),
+                );
+                meta_updates.insert("warnings".into(), json!(video.warnings));
+                let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
+            }
+        }
+
+        // 6. PDF document reader (pages, metadata, outline, ToUnicode/Flate text, encryption)
         if ext_lower == "pdf" {
             if let Some(pdf) = extract_pdf(&full_path) {
                 let mut meta_updates = Map::new();
                 meta_updates.insert("page_count".into(), json!(pdf.page_count));
                 meta_updates.insert("encrypted".into(), json!(pdf.encrypted));
-                if let Some(ref t) = pdf.title {
-                    meta_updates.insert("title".into(), Value::String(t.clone()));
-                }
-                if let Some(ref a) = pdf.author {
-                    meta_updates.insert("author".into(), Value::String(a.clone()));
-                }
-                if !pdf.warnings.is_empty() {
-                    meta_updates.insert("warnings".into(), json!(pdf.warnings));
-                }
+                meta_updates.insert("has_text".into(), json!(!pdf.pages.is_empty()));
+                meta_updates.insert("title".into(), json!(pdf.title));
+                meta_updates.insert("author".into(), json!(pdf.author));
+                meta_updates.insert("subject".into(), json!(pdf.subject));
+                meta_updates.insert("outline".into(), json!(pdf.outline));
+                meta_updates.insert("warnings".into(), json!(pdf.warnings));
                 let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
 
-                let mut segs: Vec<(String, String)> = Vec::new();
+                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
                 if let Some(ref t) = pdf.title {
-                    segs.push(("meta:title".into(), t.clone()));
+                    segs.push(("text", "meta:title".into(), t.clone()));
                 }
                 for p in &pdf.pages {
                     let trimmed = p.text.trim();
                     if !trimmed.is_empty() {
-                        segs.push((format!("page:{}", p.page_number), trimmed.to_string()));
+                        segs.push((
+                            "text",
+                            format!("page:{}", p.page_number),
+                            trimmed.to_string(),
+                        ));
                     }
+                }
+                for item in &pdf.outline {
+                    let locator = match item.page {
+                        Some(page) => format!("page:{page}"),
+                        None => "outline".to_string(),
+                    };
+                    segs.push(("outline", locator, item.title.clone()));
                 }
                 if !segs.is_empty() {
                     let inputs: Vec<SegmentInput<'_>> = segs
                         .iter()
-                        .map(|(loc, txt)| SegmentInput {
-                            kind: "text",
+                        .map(|(kind, loc, txt)| SegmentInput {
+                            kind,
                             locator: loc.as_str(),
                             summary: txt.as_str(),
                             metadata_json: "{}",
@@ -1038,27 +1172,57 @@ pub fn index_root_full(
                 let slice = &bytes[..bytes.len().min(256 * 1024)];
                 let text = String::from_utf8_lossy(slice);
                 let is_lyrics = matches!(ext_lower.as_str(), "lrc" | "srt" | "vtt");
-                let mut segs: Vec<(String, String)> = Vec::new();
+                let is_markdown = ext_lower == "md";
+                let mut segs: Vec<(&'static str, String, String)> = Vec::new();
+                let mut markdown_outline: Vec<Value> = Vec::new();
                 if is_lyrics {
                     for (idx, line) in text.lines().enumerate() {
                         let cleaned = strip_lrc_timestamps(line);
-                        if !cleaned.is_empty() && !cleaned.chars().all(|c| c.is_ascii_digit()) && !cleaned.contains("-->") {
-                            segs.push((format!("line:{}", idx + 1), cleaned));
+                        if !cleaned.is_empty()
+                            && !cleaned.chars().all(|c| c.is_ascii_digit())
+                            && !cleaned.contains("-->")
+                        {
+                            segs.push(("lyrics", format!("line:{}", idx + 1), cleaned));
                         }
                     }
                 } else {
                     for (idx, para) in text.split("\n\n").enumerate() {
                         let trimmed = para.trim();
                         if !trimmed.is_empty() {
-                            segs.push((format!("para:{}", idx + 1), trimmed.to_string()));
+                            segs.push((
+                                "text",
+                                format!("para:{}", idx + 1),
+                                trimmed.to_string(),
+                            ));
+                        }
+                    }
+                    if is_markdown {
+                        for (idx, line) in text.lines().enumerate() {
+                            if let Some((level, heading)) = parse_markdown_heading(line) {
+                                let line_no = idx + 1;
+                                segs.push((
+                                    "outline",
+                                    format!("line:{line_no}"),
+                                    heading.clone(),
+                                ));
+                                markdown_outline.push(json!({
+                                    "title": heading,
+                                    "line": line_no,
+                                    "level": level,
+                                }));
+                            }
                         }
                     }
                 }
-                let seg_kind = if is_lyrics { "lyrics" } else { "text" };
+                if is_markdown {
+                    let mut meta_updates = Map::new();
+                    meta_updates.insert("outline".into(), Value::Array(markdown_outline));
+                    let _ = merge_revision_metadata(catalog, rev_id, &meta_updates);
+                }
                 let inputs: Vec<SegmentInput<'_>> = segs
                     .iter()
-                    .map(|(loc, txt)| SegmentInput {
-                        kind: seg_kind,
+                    .map(|(kind, loc, txt)| SegmentInput {
+                        kind,
                         locator: loc.as_str(),
                         summary: txt.as_str(),
                         metadata_json: "{}",
@@ -1074,6 +1238,10 @@ pub fn index_root_full(
 
     tx.commit()?;
 
+    if let Some(gemma_engine) = gemma {
+        let _ = index_missing_gemma_inner(catalog, gemma_engine, Some(root_id));
+    }
+
     Ok(IndexSummary {
         scan: report,
         audio_analyzed,
@@ -1082,6 +1250,342 @@ pub fn index_root_full(
         docs_indexed,
         edges_recorded,
     })
+}
+
+/// Computes CLAP 512-d neural embeddings and zero-shot neural tags for all online
+/// decodable audio files in the catalog that do not yet have `CLAP_SPACE_ID` vectors.
+pub fn index_missing_neural_for_catalog(
+    catalog: &Catalog,
+    engine: &ClapEngine,
+) -> Result<usize> {
+    let mut pending: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut seen_digests: HashSet<String> = HashSet::new();
+    let mut rev_by_digest: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = catalog.conn().prepare(
+            "SELECT h.id, h.digest, r.mount_path, l.relpath, l.ext
+             FROM location l
+             JOIN root r ON r.id = l.root_id
+             JOIN revision h ON h.id = l.head_rev
+             WHERE l.live = 1
+               AND r.online = 1
+               AND l.kind = 'audio'
+               AND h.digest IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM neural_embedding ne
+                   WHERE ne.digest = h.digest AND ne.space_id = ?1
+               )",
+        )?;
+        let rows = stmt.query_map([CLAP_SPACE_ID], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (rev_id, dig, mount_b, rel_b, ext) = row;
+            let ext_lower = ext.to_ascii_lowercase();
+            if matches!(ext_lower.as_str(), "mid" | "midi") || !is_decodable_audio_ext(&ext_lower) {
+                continue;
+            }
+            let full_path = PathBuf::from(String::from_utf8_lossy(&mount_b).into_owned())
+                .join(String::from_utf8_lossy(&rel_b).as_ref());
+            if !full_path.is_file() {
+                continue;
+            }
+            rev_by_digest.entry(dig.clone()).or_default().push(rev_id.clone());
+            if seen_digests.insert(dig.clone()) {
+                pending.push((rev_id, dig, full_path));
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let computed: Vec<(String, Vec<NeuralEmbedding>, Vec<NeuralTag>)> = pending
+        .into_iter()
+        .filter_map(|(_rev, dig, path)| {
+            let decoded = decode_audio_any(&path).ok()?;
+            let wins = engine
+                .encode_audio_windows(&decoded.mono, decoded.info.sample_rate)
+                .ok()?;
+            if wins.is_empty() {
+                return None;
+            }
+            let tags = engine.tag_windows(&wins, 6);
+            let rows: Vec<NeuralEmbedding> = wins
+                .into_iter()
+                .map(|w| NeuralEmbedding {
+                    digest: dig.clone(),
+                    space_id: CLAP_SPACE_ID.into(),
+                    window_idx: w.window_idx,
+                    start_ms: w.start_ms,
+                    end_ms: w.end_ms,
+                    dim: CLAP_DIM,
+                    vec: encode_neural_bytes(&w.vec),
+                })
+                .collect();
+            Some((dig, rows, tags))
+        })
+        .collect();
+
+    if computed.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = TxGuard::begin(catalog.conn())?;
+    let mut embedded = 0usize;
+    for (dig, rows, tags) in computed {
+        catalog.upsert_neural_embeddings(&dig, CLAP_SPACE_ID, &rows)?;
+        if !tags.is_empty() {
+            if let Ok(Some(mut af)) = catalog.get_audio_features(&dig) {
+                let mut val: Value =
+                    serde_json::from_str(&af.descriptors_json).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    if let Ok(tv) = serde_json::to_value(&tags) {
+                        obj.insert("_neural_tags".into(), tv);
+                    }
+                }
+                if let Ok(updated) = serde_json::to_string(&val) {
+                    af.descriptors_json = updated;
+                    let _ = catalog.upsert_audio_features(&af);
+                }
+            }
+            if let Some(revs) = rev_by_digest.get(&dig) {
+                let summary = tags
+                    .iter()
+                    .map(|t| t.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                for rev_id in revs {
+                    let _ = replace_segments_in_tx(
+                        catalog.conn(),
+                        rev_id,
+                        "clap.v1",
+                        &[SegmentInput {
+                            kind: "neural",
+                            locator: "clap",
+                            summary: &summary,
+                            metadata_json: "{}",
+                        }],
+                    );
+                }
+            }
+        }
+        embedded += 1;
+    }
+    tx.commit()?;
+    Ok(embedded)
+}
+
+fn is_gemma_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+}
+
+enum GemmaJob {
+    Image { digest: String, path: PathBuf },
+    Document { digest: String, title: String, text: String },
+    Audio { digest: String, path: PathBuf },
+}
+
+/// Computes EmbeddingGemma 2 (768-d) unified multimodal embeddings for all online
+/// images, documents/PDFs, and decodable audio files in the catalog missing `GEMMA_SPACE_ID`.
+pub fn index_missing_gemma_for_catalog(
+    catalog: &Catalog,
+    engine: &GemmaEngine,
+) -> Result<usize> {
+    index_missing_gemma_inner(catalog, engine, None)
+}
+
+fn index_missing_gemma_inner(
+    catalog: &Catalog,
+    engine: &GemmaEngine,
+    root_filter: Option<&str>,
+) -> Result<usize> {
+    let mut jobs: Vec<GemmaJob> = Vec::new();
+    let mut seen_digests: HashSet<String> = HashSet::new();
+
+    {
+        let mut candidates: Vec<(String, String, Vec<u8>, Vec<u8>, String, String)> = Vec::new();
+        if let Some(rid) = root_filter {
+            let mut stmt = catalog.conn().prepare(
+                "SELECT h.id, h.digest, r.mount_path, l.relpath, l.kind, l.ext
+                 FROM location l
+                 JOIN root r ON r.id = l.root_id
+                 JOIN revision h ON h.id = l.head_rev
+                 WHERE l.root_id = ?1
+                   AND l.live = 1
+                   AND r.online = 1
+                   AND h.digest IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM neural_embedding ne
+                       WHERE ne.digest = h.digest AND ne.space_id = ?2
+                   )",
+            )?;
+            let rows = stmt.query_map(params![rid, GEMMA_SPACE_ID], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                candidates.push(row);
+            }
+        } else {
+            let mut stmt = catalog.conn().prepare(
+                "SELECT h.id, h.digest, r.mount_path, l.relpath, l.kind, l.ext
+                 FROM location l
+                 JOIN root r ON r.id = l.root_id
+                 JOIN revision h ON h.id = l.head_rev
+                 WHERE l.live = 1
+                   AND r.online = 1
+                   AND h.digest IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM neural_embedding ne
+                       WHERE ne.digest = h.digest AND ne.space_id = ?1
+                   )",
+            )?;
+            let rows = stmt.query_map([GEMMA_SPACE_ID], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                candidates.push(row);
+            }
+        }
+
+        let mut seg_stmt = catalog.conn().prepare(
+            "SELECT summary FROM segment
+             WHERE rev = ?1 AND kind NOT IN ('name', 'acoustic', 'neural')
+             ORDER BY id LIMIT 40",
+        )?;
+
+        for (rev_id, dig, mount_b, rel_b, kind, ext) in candidates {
+            if seen_digests.contains(&dig) {
+                continue;
+            }
+            let ext_lower = ext.to_ascii_lowercase();
+            let rel_str = String::from_utf8_lossy(&rel_b).into_owned();
+            let full_path =
+                PathBuf::from(String::from_utf8_lossy(&mount_b).into_owned()).join(&rel_str);
+            if !full_path.is_file() {
+                continue;
+            }
+            let display_title = Path::new(&rel_str)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_str)
+                .to_string();
+
+            if is_gemma_image_ext(&ext_lower) {
+                seen_digests.insert(dig.clone());
+                jobs.push(GemmaJob::Image {
+                    digest: dig,
+                    path: full_path,
+                });
+            } else if kind == "audio"
+                && !matches!(ext_lower.as_str(), "mid" | "midi")
+                && is_decodable_audio_ext(&ext_lower)
+            {
+                seen_digests.insert(dig.clone());
+                jobs.push(GemmaJob::Audio {
+                    digest: dig,
+                    path: full_path,
+                });
+            } else if kind == "document" || matches!(ext_lower.as_str(), "pdf" | "md" | "txt" | "lrc" | "srt" | "vtt" | "svg") {
+                let mut text = String::new();
+                if let Ok(rows) = seg_stmt.query_map([&rev_id], |r| r.get::<_, String>(0)) {
+                    for s in rows.flatten() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&s);
+                        if text.len() >= 4000 {
+                            break;
+                        }
+                    }
+                }
+                if text.trim().is_empty() {
+                    if let Ok(raw) = fs::read_to_string(&full_path) {
+                        text = raw.chars().take(4000).collect();
+                    }
+                }
+                if !text.trim().is_empty() {
+                    seen_digests.insert(dig.clone());
+                    jobs.push(GemmaJob::Document {
+                        digest: dig,
+                        title: display_title,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+
+    let mut computed: Vec<(String, NeuralEmbedding)> = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let (digest, res) = match job {
+            GemmaJob::Image { digest, path } => (digest, engine.encode_image_path(&path)),
+            GemmaJob::Document {
+                digest,
+                title,
+                text,
+            } => (digest, engine.encode_document(Some(&title), &text)),
+            GemmaJob::Audio { digest, path } => {
+                let res = match decode_audio_any(&path) {
+                    Ok(decoded) => engine.encode_audio(&decoded.mono, decoded.info.sample_rate),
+                    Err(_) => continue,
+                };
+                (digest, res)
+            }
+        };
+        if let Ok(vec768) = res {
+            computed.push((
+                digest.clone(),
+                NeuralEmbedding {
+                    digest,
+                    space_id: GEMMA_SPACE_ID.into(),
+                    window_idx: 0,
+                    start_ms: 0,
+                    end_ms: 0,
+                    dim: GEMMA_DIM,
+                    vec: encode_vec_bytes_768(&vec768),
+                },
+            ));
+        }
+    }
+
+    if computed.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = TxGuard::begin(catalog.conn())?;
+    let mut embedded = 0usize;
+    for (dig, row) in computed {
+        catalog.upsert_neural_embeddings(&dig, GEMMA_SPACE_ID, &[row])?;
+        embedded += 1;
+    }
+    tx.commit()?;
+    Ok(embedded)
 }
 
 fn merge_revision_metadata(
@@ -1237,6 +1741,30 @@ fn split_identifier_words(s: &str) -> String {
     out
 }
 
+fn parse_markdown_heading(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut text = rest.trim();
+    if text.ends_with('#') {
+        let without = text.trim_end_matches('#');
+        if without.ends_with(char::is_whitespace) {
+            text = without.trim_end();
+        }
+    }
+    if text.is_empty() {
+        None
+    } else {
+        Some((hashes, text.to_string()))
+    }
+}
+
 fn strip_lrc_timestamps(line: &str) -> String {
     let mut rest = line.trim();
     while rest.starts_with('[') {
@@ -1247,4 +1775,27 @@ fn strip_lrc_timestamps(line: &str) -> String {
         }
     }
     rest.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_heading_parser_extracts_level_and_title() {
+        assert_eq!(parse_markdown_heading("# Overview"), Some((1, "Overview".into())));
+        assert_eq!(
+            parse_markdown_heading("  ### Deep Dive ###"),
+            Some((3, "Deep Dive".into()))
+        );
+        assert_eq!(parse_markdown_heading("####### too deep"), None);
+        assert_eq!(parse_markdown_heading("#nospace"), None);
+        assert_eq!(parse_markdown_heading("plain paragraph"), None);
+    }
+
+    #[test]
+    fn extra_video_extensions_classify_as_video() {
+        assert_eq!(classify_kind_from_path(b"clip.m4v"), "video");
+        assert_eq!(classify_kind_from_path(b"clip.ogv"), "video");
+    }
 }

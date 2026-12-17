@@ -186,15 +186,16 @@ export function MotifMetaballLoader({
     const segMs = cycleMs / segCount;
 
     const tick = (now: number) => {
-      const elapsed = (now - start) % cycleMs;
-      const segIdx = Math.min(segCount - 1, Math.floor(elapsed / segMs));
+      const dt = Math.max(0, now - start);
+      const elapsed = dt % cycleMs;
+      const segIdx = Math.max(0, Math.min(segCount - 1, Math.floor(elapsed / segMs)));
       const local = (elapsed - segIdx * segMs) / segMs;
       // Subtle 14% settle dwell at the start of each pose so every silhouette reads cleanly
       const activePhase = local < 0.14 ? 0 : (local - 0.14) / 0.86;
       const e = easeInOutCubic(Math.min(1, Math.max(0, activePhase)));
       const a = POSES[segIdx];
       const b = POSES[segIdx + 1];
-      const breath = Math.sin((now - start) * 0.0032) * 0.9;
+      const breath = Math.sin(dt * 0.0032) * 0.9;
 
       for (let i = 0; i < 12; i++) {
         const el = circleRefs.current[i];

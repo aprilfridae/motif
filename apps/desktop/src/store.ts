@@ -157,10 +157,25 @@ export type UiSyncState = {
   downloaded?: number;
   error?: string;
 };
+export type ModelStatus = {
+  id: string;
+  name: string;
+  description: string;
+  modality: string;
+  space_id: string;
+  dim: number;
+  status: string;
+  progress: number;
+  size_bytes: number;
+  downloaded_bytes: number;
+  error?: string | null;
+  installable: boolean;
+};
 type Status = {
   version?: string;
   update?: UpdateState;
   ui_sync?: UiSyncState;
+  models?: ModelStatus[];
   roots: Root[];
   indexing: {
     percent: number;
@@ -263,7 +278,12 @@ type Snapshot = View & { scrollTop: number; playbackTime: number };
 export const available = (i: Item) =>
   i.online && !["offline", "missing"].includes(i.availability);
 export const isAudio = (i: Item) => !!i.audio || i.kind === "audio";
+export const isVideo = (i: Item) => i.kind === "video";
+export const isPdf = (i: Item) =>
+  i.ext.toLowerCase().replace(/^\./, "") === "pdf";
 export const audioUrl = (i: Item) => url("preview/audio/" + enc(i.revision_id));
+export const videoUrl = (i: Item) => url("preview/video/" + enc(i.revision_id));
+export const fileUrl = (i: Item) => url("preview/file/" + enc(i.revision_id));
 export const preview = (i: Item) =>
   i.preview_url?.startsWith("/") ? base() + i.preview_url : i.preview_url;
 export const describe = (value: unknown): string =>
@@ -272,8 +292,44 @@ export const size = (i: Pick<Item, "size_bytes">) =>
   i.size_bytes < 1048576
     ? Math.ceil(i.size_bytes / 1024) + " KB"
     : +(i.size_bytes / 1048576).toFixed(1) + " MB";
-export const clock = (s: number) =>
-  Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+export const clock = (s: number) => {
+  if (!Number.isFinite(s) || s < 0) return "0:00";
+  return Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+};
+export async function openExternally(
+  item: Item,
+  roots: { id: string; mount_path: string }[],
+  fallbackUrl?: string,
+): Promise<boolean> {
+  if ("__TAURI_INTERNALS__" in window) {
+    const root = roots.find((r) => r.id === item.root_id);
+    if (root?.mount_path) {
+      const sep = root.mount_path.includes("\\") ? "\\" : "/";
+      const path =
+        (root.mount_path || "") + sep + item.relpath.replaceAll("/", sep);
+      try {
+        const opener = await import("@tauri-apps/plugin-opener");
+        await opener.openPath(path);
+        return true;
+      } catch {
+        // fall through to URL opening
+      }
+    }
+  }
+  const src = fallbackUrl || preview(item) || fileUrl(item);
+  if (!src) return false;
+  if ("__TAURI_INTERNALS__" in window) {
+    try {
+      const { openUrl } = await import("@tauri-apps/plugin-opener");
+      await openUrl(src);
+      return true;
+    } catch {
+      // fall through to browser open
+    }
+  }
+  window.open(src, "_blank", "noopener,noreferrer");
+  return true;
+}
 const kinds: Partial<Record<Panel, string>> = {
   Audio: "audio",
   Video: "video",
@@ -485,6 +541,10 @@ export function useStore() {
           } else if (msg.kind === "update_status" && msg.update) {
             setStatus((prev) =>
               prev ? { ...prev, update: msg.update } : prev,
+            );
+          } else if (msg.kind === "model_status" && msg.models) {
+            setStatus((prev) =>
+              prev ? { ...prev, models: msg.models } : prev,
             );
           } else if (msg.kind === "update_restarting") {
             notify(
@@ -824,6 +884,34 @@ export function useStore() {
       return false;
     }
   }
+  async function installModel(modelId: string) {
+    try {
+      const r = await api<{ ok?: boolean; models?: ModelStatus[] }>(
+        "models/install",
+        { model_id: modelId },
+      );
+      if (r.models) {
+        setStatus((prev) => (prev ? { ...prev, models: r.models } : prev));
+      }
+      notify("Downloading neural audio model…");
+      window.setTimeout(reload, 1000);
+      return true;
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
+  async function reindexNeural() {
+    try {
+      await api("models/reindex", {});
+      notify("Embedding audio library with LAION CLAP…");
+      window.setTimeout(reload, 1200);
+      return true;
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
   async function openReleasePage() {
     const page =
       status?.update?.page || "https://github.com/aprilfridae/motif/releases";
@@ -886,6 +974,8 @@ export function useStore() {
     removeFolder,
     updateAction,
     uiSyncAction,
+    installModel,
+    reindexNeural,
     openReleasePage,
   };
 }

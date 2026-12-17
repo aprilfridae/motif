@@ -162,3 +162,15 @@ CREATE TABLE IF NOT EXISTS export_job(
   CHECK((project_rev IS NULL) <> (snapshot_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS export_path ON export_job(root_id,relpath,state);
+
+CREATE TABLE IF NOT EXISTS neural_embedding(
+  digest TEXT NOT NULL REFERENCES content(digest) ON DELETE CASCADE,
+  space_id TEXT NOT NULL,
+  window_idx INTEGER NOT NULL DEFAULT 0,
+  start_ms INTEGER NOT NULL DEFAULT 0,
+  end_ms INTEGER NOT NULL DEFAULT 0,
+  dim INTEGER NOT NULL,
+  vec BLOB NOT NULL,
+  PRIMARY KEY(digest, space_id, window_idx)
+);
+CREATE INDEX IF NOT EXISTS idx_neural_emb_space ON neural_embedding(space_id, digest);

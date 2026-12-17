@@ -1,8 +1,17 @@
 //! Scoped Motif Broker API shared across Desktop, Launcher, Hosts, and MCP.
 
-use crate::indexer::{decode_timbre_bytes, index_root_full, IndexSummary};
+use crate::indexer::{
+    decode_timbre_bytes, index_missing_gemma_for_catalog, index_missing_neural_for_catalog,
+    index_root_full_with_neural, IndexSummary,
+};
 use crate::{BrokerError, Result};
 use catalog::{Catalog, EdgeInput, ManualDecision, RootId};
+use neural::{
+    cosine_unit as neural_cosine, cosine_unit_768 as gemma_cosine,
+    decode_vec_bytes as decode_neural_bytes, decode_vec_bytes_768 as decode_gemma_bytes,
+    l2_normalize as neural_l2_normalize, l2_normalize_768 as gemma_l2_normalize, ModelManager,
+    NeuralTag, CLAP_DIM, CLAP_SPACE_ID, GEMMA_DIM, GEMMA_SPACE_ID,
+};
 use query::{
     decode_semantic_bytes, fuse_routes, is_supported_audio_ext, parse_query,
     parse_semantic_audio_query, score_audio_semantic, top_k_similar, AcousticProfile, AcousticTag,
@@ -14,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use watch::{OsVolumeProbe, ScanPolicy, VolumeProbe};
 
@@ -321,20 +330,74 @@ struct PeaksJson {
 struct TagsOnlyJson {
     #[serde(default)]
     tags: Vec<AcousticTag>,
+    #[serde(default, rename = "_neural_tags")]
+    neural_tags: Vec<NeuralTag>,
 }
 
-fn extract_top_acoustic_tags(tags: &[AcousticTag]) -> Vec<String> {
+struct NeuralWindowEntry {
+    start_ms: u64,
+    vec: [f32; CLAP_DIM],
+}
+
+struct CachedNeuralRow {
+    revision_id: String,
+    root_id: String,
+    ext: String,
+    neg_hay: String,
+    effective_bpm: Option<f64>,
+    canonical_key: Option<String>,
+    windows: Vec<NeuralWindowEntry>,
+}
+
+struct NeuralAudioCache {
+    stamp: (i64, u64, i64, i64),
+    rows: Vec<CachedNeuralRow>,
+    by_rev: HashMap<String, usize>,
+}
+
+struct CachedGemmaRow {
+    revision_id: String,
+    root_id: String,
+    kind: String,
+    ext: String,
+    neg_hay: String,
+    effective_bpm: Option<f64>,
+    canonical_key: Option<String>,
+    vec: [f32; GEMMA_DIM],
+}
+
+struct GemmaMultimodalCache {
+    stamp: (i64, u64, i64, i64),
+    rows: Vec<CachedGemmaRow>,
+    by_rev: HashMap<String, usize>,
+}
+
+fn extract_top_acoustic_tags(tags: &[AcousticTag], neural_tags: &[NeuralTag]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(6);
+    // Prefer real neural CLAP zero-shot tags first!
+    for nt in neural_tags {
+        if out.len() >= 6 {
+            break;
+        }
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(&nt.label)) {
+            out.push(nt.label.clone());
+        }
+    }
     let mut filtered: Vec<(&str, f32)> = tags
         .iter()
         .filter(|t| t.score >= 0.45)
         .map(|t| (t.label.as_str(), t.score))
         .collect();
     filtered.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    filtered
-        .into_iter()
-        .take(6)
-        .map(|(l, _)| l.to_string())
-        .collect()
+    for (l, _) in filtered {
+        if out.len() >= 6 {
+            break;
+        }
+        if !out.iter().any(|s| s.eq_ignore_ascii_case(l)) {
+            out.push(l.to_string());
+        }
+    }
+    out
 }
 
 pub struct Broker {
@@ -342,7 +405,10 @@ pub struct Broker {
     paused: AtomicBool,
     write_epoch: AtomicU64,
     semantic_cache: Mutex<Option<SemanticAudioCache>>,
+    neural_cache: Mutex<Option<NeuralAudioCache>>,
+    gemma_cache: Mutex<Option<GemmaMultimodalCache>>,
     location_cache: Mutex<Option<LocationIndexCache>>,
+    models: Option<Arc<ModelManager>>,
 }
 
 impl Broker {
@@ -352,7 +418,10 @@ impl Broker {
             paused: AtomicBool::new(false),
             write_epoch: AtomicU64::new(0),
             semantic_cache: Mutex::new(None),
+            neural_cache: Mutex::new(None),
+            gemma_cache: Mutex::new(None),
             location_cache: Mutex::new(None),
+            models: None,
         })
     }
 
@@ -362,8 +431,47 @@ impl Broker {
             paused: AtomicBool::new(false),
             write_epoch: AtomicU64::new(0),
             semantic_cache: Mutex::new(None),
+            neural_cache: Mutex::new(None),
+            gemma_cache: Mutex::new(None),
             location_cache: Mutex::new(None),
+            models: None,
         })
+    }
+
+    pub fn set_models(&mut self, models: Arc<ModelManager>) {
+        self.models = Some(models);
+    }
+
+    pub fn models(&self) -> Option<&Arc<ModelManager>> {
+        self.models.as_ref()
+    }
+
+    pub fn index_missing_neural_audio(&self) -> Result<usize> {
+        let Some(clap) = self.models.as_ref().and_then(|m| m.clap()) else {
+            return Ok(0);
+        };
+        let n = index_missing_neural_for_catalog(&self.catalog, &clap)?;
+        if n > 0 {
+            self.bump_write_epoch();
+        }
+        Ok(n)
+    }
+
+    pub fn index_missing_gemma_multimodal(&self) -> Result<usize> {
+        let Some(gemma) = self.models.as_ref().and_then(|m| m.gemma()) else {
+            return Ok(0);
+        };
+        let n = index_missing_gemma_for_catalog(&self.catalog, &gemma)?;
+        if n > 0 {
+            self.bump_write_epoch();
+        }
+        Ok(n)
+    }
+
+    pub fn index_missing_all_neural(&self) -> Result<usize> {
+        let a = self.index_missing_neural_audio()?;
+        let b = self.index_missing_gemma_multimodal()?;
+        Ok(a + b)
     }
 
     fn bump_write_epoch(&self) {
@@ -458,12 +566,17 @@ impl Broker {
             };
 
             let semantic_vec = decode_semantic_bytes(&vec_bytes);
+            let neural_tags = serde_json::from_str::<TagsOnlyJson>(&desc_json)
+                .ok()
+                .map(|t| t.neural_tags)
+                .unwrap_or_default();
             let tags_lower: Vec<String> = profile
                 .tags
                 .iter()
                 .map(|t| t.label.to_ascii_lowercase())
+                .chain(neural_tags.iter().map(|t| t.label.to_ascii_lowercase()))
                 .collect();
-            let top_acoustic_tags = extract_top_acoustic_tags(&profile.tags);
+            let top_acoustic_tags = extract_top_acoustic_tags(&profile.tags, &neural_tags);
 
             let idx = rows.len();
             by_rev.insert(rev.clone(), idx);
@@ -502,6 +615,226 @@ impl Broker {
         let needs_refresh = guard.as_ref().map(|c| c.stamp != stamp).unwrap_or(true);
         if needs_refresh {
             *guard = Some(self.load_semantic_cache(stamp)?);
+        }
+        Ok(guard)
+    }
+
+    fn ensure_neural_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<NeuralAudioCache>>> {
+        let conn = self.catalog.conn();
+        let data_version: i64 = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        let (total_changes, ne_count): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT total_changes(), (SELECT count(*) FROM neural_embedding WHERE space_id = ?1)",
+            )?
+            .query_row([CLAP_SPACE_ID], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let stamp = (
+            data_version,
+            self.write_epoch.load(Ordering::Acquire),
+            total_changes,
+            ne_count,
+        );
+        let mut guard = self
+            .neural_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_refresh = guard.as_ref().map(|c| c.stamp != stamp).unwrap_or(true);
+        if needs_refresh {
+            let mut stmt = conn.prepare_cached(
+                "SELECT h.id, l.root_id, l.relpath, l.kind, l.ext, h.metadata_json,
+                        af.bpm, af.musical_key, ne.start_ms, ne.vec
+                 FROM location l
+                 JOIN revision h ON h.id = l.head_rev
+                 JOIN neural_embedding ne ON ne.digest = h.digest AND ne.space_id = ?1
+                 LEFT JOIN audio_features af ON af.digest = h.digest
+                 WHERE l.live = 1
+                 ORDER BY h.id, ne.window_idx",
+            )?;
+            let iter = stmt.query_map([CLAP_SPACE_ID], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)? as u64,
+                    r.get::<_, Vec<u8>>(9)?,
+                ))
+            })?;
+
+            let mut rows: Vec<CachedNeuralRow> = Vec::new();
+            let mut by_rev: HashMap<String, usize> = HashMap::new();
+            for item in iter.flatten() {
+                let (
+                    rev,
+                    root_id,
+                    relpath_bytes,
+                    _kind,
+                    ext,
+                    metadata_json,
+                    af_bpm,
+                    af_key,
+                    start_ms,
+                    vec_bytes,
+                ) = item;
+                let Some(vec) = decode_neural_bytes(&vec_bytes) else {
+                    continue;
+                };
+                if let Some(&idx) = by_rev.get(&rev) {
+                    rows[idx].windows.push(NeuralWindowEntry { start_ms, vec });
+                    continue;
+                }
+                let rel_str = String::from_utf8_lossy(&relpath_bytes);
+                let display_name = Path::new(rel_str.as_ref())
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rel_str.as_ref().to_string());
+                let neg_hay = format!("{} {}", display_name, rel_str).to_ascii_lowercase();
+                let (effective_bpm, canonical_key) = if af_bpm.is_some() && af_key.is_some() {
+                    (af_bpm, af_key.as_deref().map(normalize_musical_key))
+                } else if metadata_json.len() > 2 {
+                    let meta: Value = serde_json::from_str(&metadata_json).unwrap_or(Value::Null);
+                    let eff_bpm = af_bpm.or_else(|| meta.get("bpm").and_then(|v| v.as_f64()));
+                    let canon_key = af_key
+                        .as_deref()
+                        .or_else(|| meta.get("musical_key").and_then(|v| v.as_str()))
+                        .map(normalize_musical_key);
+                    (eff_bpm, canon_key)
+                } else {
+                    (af_bpm, af_key.as_deref().map(normalize_musical_key))
+                };
+                let idx = rows.len();
+                by_rev.insert(rev.clone(), idx);
+                rows.push(CachedNeuralRow {
+                    revision_id: rev,
+                    root_id,
+                    ext,
+                    neg_hay,
+                    effective_bpm,
+                    canonical_key,
+                    windows: vec![NeuralWindowEntry { start_ms, vec }],
+                });
+            }
+            *guard = Some(NeuralAudioCache {
+                stamp,
+                rows,
+                by_rev,
+            });
+        }
+        Ok(guard)
+    }
+
+    fn ensure_gemma_cache(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<GemmaMultimodalCache>>> {
+        let conn = self.catalog.conn();
+        let data_version: i64 = conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?;
+        let (total_changes, ne_count): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT total_changes(), (SELECT count(*) FROM neural_embedding WHERE space_id = ?1)",
+            )?
+            .query_row([GEMMA_SPACE_ID], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let stamp = (
+            data_version,
+            self.write_epoch.load(Ordering::Acquire),
+            total_changes,
+            ne_count,
+        );
+        let mut guard = self
+            .gemma_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let needs_refresh = guard.as_ref().map(|c| c.stamp != stamp).unwrap_or(true);
+        if needs_refresh {
+            let mut stmt = conn.prepare_cached(
+                "SELECT h.id, l.root_id, l.relpath, l.kind, l.ext, h.metadata_json,
+                        af.bpm, af.musical_key, ne.vec
+                 FROM location l
+                 JOIN revision h ON h.id = l.head_rev
+                 JOIN neural_embedding ne ON ne.digest = h.digest AND ne.space_id = ?1 AND ne.window_idx = 0
+                 LEFT JOIN audio_features af ON af.digest = h.digest
+                 WHERE l.live = 1
+                 ORDER BY h.id",
+            )?;
+            let iter = stmt.query_map([GEMMA_SPACE_ID], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Vec<u8>>(8)?,
+                ))
+            })?;
+
+            let mut rows: Vec<CachedGemmaRow> = Vec::new();
+            let mut by_rev: HashMap<String, usize> = HashMap::new();
+            for item in iter.flatten() {
+                let (
+                    rev,
+                    root_id,
+                    relpath_bytes,
+                    kind,
+                    ext,
+                    metadata_json,
+                    af_bpm,
+                    af_key,
+                    vec_bytes,
+                ) = item;
+                let Some(vec) = decode_gemma_bytes(&vec_bytes) else {
+                    continue;
+                };
+                if by_rev.contains_key(&rev) {
+                    continue;
+                }
+                let rel_str = String::from_utf8_lossy(&relpath_bytes);
+                let display_name = Path::new(rel_str.as_ref())
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rel_str.as_ref().to_string());
+                let neg_hay = format!("{display_name} {rel_str}").to_ascii_lowercase();
+                let (effective_bpm, canonical_key) = if af_bpm.is_some() && af_key.is_some() {
+                    (af_bpm, af_key.as_deref().map(normalize_musical_key))
+                } else if metadata_json.len() > 2 {
+                    let meta: Value = serde_json::from_str(&metadata_json).unwrap_or(Value::Null);
+                    let eff_bpm = af_bpm.or_else(|| meta.get("bpm").and_then(|v| v.as_f64()));
+                    let canon_key = af_key
+                        .as_deref()
+                        .or_else(|| meta.get("musical_key").and_then(|v| v.as_str()))
+                        .map(normalize_musical_key);
+                    (eff_bpm, canon_key)
+                } else {
+                    (af_bpm, af_key.as_deref().map(normalize_musical_key))
+                };
+                let idx = rows.len();
+                by_rev.insert(rev.clone(), idx);
+                rows.push(CachedGemmaRow {
+                    revision_id: rev,
+                    root_id,
+                    kind,
+                    ext,
+                    neg_hay,
+                    effective_bpm,
+                    canonical_key,
+                    vec,
+                });
+            }
+            *guard = Some(GemmaMultimodalCache {
+                stamp,
+                rows,
+                by_rev,
+            });
         }
         Ok(guard)
     }
@@ -550,7 +883,7 @@ impl Broker {
             }
             let has_rich_segments: bool = conn
                 .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM segment WHERE kind NOT IN ('name', 'acoustic') LIMIT 1)",
+                    "SELECT EXISTS(SELECT 1 FROM segment WHERE kind NOT IN ('name', 'acoustic', 'neural') LIMIT 1)",
                 )?
                 .query_row([], |r| r.get(0))?;
             let has_edges: bool = conn
@@ -594,7 +927,16 @@ impl Broker {
     pub fn scan_root(&self, root_id: &str) -> Result<IndexSummary> {
         let probe = OsVolumeProbe;
         let policy = ScanPolicy::default();
-        let res = index_root_full(&self.catalog, root_id, &probe, &policy);
+        let clap = self.models.as_ref().and_then(|m| m.clap());
+        let gemma = self.models.as_ref().and_then(|m| m.gemma());
+        let res = index_root_full_with_neural(
+            &self.catalog,
+            root_id,
+            &probe,
+            &policy,
+            clap.as_deref(),
+            gemma.as_deref(),
+        );
         self.bump_write_epoch();
         res
     }
@@ -605,7 +947,16 @@ impl Broker {
         probe: &dyn VolumeProbe,
     ) -> Result<IndexSummary> {
         let policy = ScanPolicy::default();
-        let res = index_root_full(&self.catalog, root_id, probe, &policy);
+        let clap = self.models.as_ref().and_then(|m| m.clap());
+        let gemma = self.models.as_ref().and_then(|m| m.gemma());
+        let res = index_root_full_with_neural(
+            &self.catalog,
+            root_id,
+            probe,
+            &policy,
+            clap.as_deref(),
+            gemma.as_deref(),
+        );
         self.bump_write_epoch();
         res
     }
@@ -648,6 +999,9 @@ impl Broker {
         let mut total_files = 0usize;
         let mut total_audio = 0usize;
         let mut analyzed_audio = 0usize;
+        let mut neural_audio_done = 0usize;
+        let mut total_gemma_eligible = 0usize;
+        let mut gemma_done = 0usize;
         let mut attention = Vec::new();
 
         for r in all_roots {
@@ -667,7 +1021,9 @@ impl Broker {
                 |row| row.get(0),
             )?;
             let audio_cnt: usize = self.catalog.conn().query_row(
-                "SELECT count(*) FROM location WHERE root_id = ?1 AND live = 1 AND ext = 'wav'",
+                "SELECT count(*) FROM location
+                 WHERE root_id = ?1 AND live = 1 AND kind = 'audio'
+                   AND lower(ext) NOT IN ('mid', 'midi')",
                 [&r.id],
                 |row| row.get(0),
             )?;
@@ -675,13 +1031,45 @@ impl Broker {
                 "SELECT count(*) FROM live_head h
                  JOIN location l ON l.id = h.loc
                  JOIN audio_features af ON af.digest = h.digest
-                 WHERE l.root_id = ?1 AND l.ext = 'wav'",
+                 WHERE l.root_id = ?1 AND l.live = 1 AND l.kind = 'audio'
+                   AND lower(l.ext) NOT IN ('mid', 'midi')",
                 [&r.id],
+                |row| row.get(0),
+            )?;
+            let neural_done: usize = self.catalog.conn().query_row(
+                "SELECT count(DISTINCT h.id) FROM live_head h
+                 JOIN location l ON l.id = h.loc
+                 JOIN neural_embedding ne ON ne.digest = h.digest AND ne.space_id = ?2
+                 WHERE l.root_id = ?1 AND l.live = 1 AND l.kind = 'audio'
+                   AND lower(l.ext) NOT IN ('mid', 'midi')",
+                params![&r.id, CLAP_SPACE_ID],
+                |row| row.get(0),
+            )?;
+            let gemma_elig: usize = self.catalog.conn().query_row(
+                "SELECT count(*) FROM location
+                 WHERE root_id = ?1 AND live = 1
+                   AND (
+                     (kind = 'audio' AND lower(ext) NOT IN ('mid', 'midi'))
+                     OR lower(ext) IN ('png','jpg','jpeg','webp','gif','bmp','pdf','md','txt','lrc','srt','vtt','svg')
+                     OR kind = 'document'
+                   )",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let gemma_cnt: usize = self.catalog.conn().query_row(
+                "SELECT count(DISTINCT h.id) FROM live_head h
+                 JOIN location l ON l.id = h.loc
+                 JOIN neural_embedding ne ON ne.digest = h.digest AND ne.space_id = ?2
+                 WHERE l.root_id = ?1 AND l.live = 1",
+                params![&r.id, GEMMA_SPACE_ID],
                 |row| row.get(0),
             )?;
             total_files += count;
             total_audio += audio_cnt;
             analyzed_audio += audio_done;
+            neural_audio_done += neural_done;
+            total_gemma_eligible += gemma_elig;
+            gemma_done += gemma_cnt;
 
             // Unresolved reader references show up in attention!
             let mut unresolved = self.catalog.conn().prepare(
@@ -733,6 +1121,30 @@ impl Broker {
                     "Complete".into()
                 } else {
                     "Running".into()
+                },
+            },
+            StageStatusDto {
+                name: "Neural audio (LAION CLAP 512-d)".into(),
+                completed: neural_audio_done,
+                remaining: total_audio.saturating_sub(neural_audio_done),
+                status: if self.models.as_ref().and_then(|m| m.clap()).is_none() {
+                    "Model not installed".into()
+                } else if neural_audio_done >= total_audio {
+                    "Complete".into()
+                } else {
+                    "Indexing".into()
+                },
+            },
+            StageStatusDto {
+                name: "Multimodal neural (EmbeddingGemma 2 768-d)".into(),
+                completed: gemma_done,
+                remaining: total_gemma_eligible.saturating_sub(gemma_done),
+                status: if self.models.as_ref().and_then(|m| m.gemma()).is_none() {
+                    "Model not installed".into()
+                } else if gemma_done >= total_gemma_eligible {
+                    "Complete".into()
+                } else {
+                    "Indexing".into()
                 },
             },
             StageStatusDto {
@@ -971,14 +1383,20 @@ impl Broker {
                 }
             }
             let has_rich_segments = loc_cache.has_rich_segments;
+            let clap_ready = self
+                .models
+                .as_ref()
+                .and_then(|m| m.clap())
+                .is_some();
             for term in &effective_terms {
                 let mut seen_for_term: HashSet<String> = HashSet::new();
                 // Exact FTS5 token + prefix match (`term*`)
                 for hit in self.catalog.fts_search(term, &allowed, 100)? {
-                    // Avoid double-counting acoustic descriptor segments when semantic_audio Route 3 is active
-                    if sem_q.has_signal()
+                    // Avoid double-counting or word-splitting auto-generated acoustic/neural tags
+                    // when real neural CLAP (Route 3A) or semantic audio (Route 3B) is active.
+                    if (clap_ready || sem_q.has_signal())
                         && !parsed.is_literal_id
-                        && hit.locator.as_deref() == Some("descriptors")
+                        && matches!(hit.locator.as_deref(), Some("descriptors") | Some("clap"))
                     {
                         continue;
                     }
@@ -1070,7 +1488,7 @@ impl Broker {
                         "SELECT s.rev, s.kind, s.summary FROM segment s
                          JOIN location l ON l.head_rev = s.rev AND l.live = 1
                          WHERE l.root_id IN (SELECT value FROM json_each(?1))
-                           AND s.kind NOT IN ('name', 'acoustic')
+                           AND s.kind NOT IN ('name', 'acoustic', 'neural')
                            AND lower(s.summary) LIKE ?2
                          LIMIT 60",
                     )?;
@@ -1123,9 +1541,168 @@ impl Broker {
                     .then_with(|| a.revision_id.cmp(&b.revision_id))
             });
 
-            // Route 3: Semantic Acoustic Audio Search (in-memory zero-JSON cache!)
-            // Works even when filenames are opaque (e.g. `TRACK_042.mp3`) and have zero tags.
-            // Never fire semantic expansion on exact literal filenames/IDs (e.g. `Hat_crisp_02_copy.wav`).
+            // Route 3A: Real Neural CLAP Audio-Text Search (512-d ONNX embeddings!)
+            // Understands ANY natural-language audio query (instruments, genres, vocals,
+            // moods, effects, production styles) even with opaque filenames & zero tags.
+            let audio_eligible_kind = kind_filter
+                .as_deref()
+                .map(|k| k == "audio")
+                .unwrap_or(true)
+                && (parsed.kinds.is_empty() || parsed.kinds.iter().any(|k| k == "audio"));
+            let mut neural_route_fired = false;
+            if audio_eligible_kind && !parsed.is_literal_id {
+                if let Some(clap) = self.models.as_ref().and_then(|m| m.clap()) {
+                    let neural_query_text = if !parsed.exact_phrases.is_empty() {
+                        parsed.exact_phrases.join(" ")
+                    } else if !effective_terms.is_empty() {
+                        effective_terms.join(" ")
+                    } else {
+                        parsed.terms.join(" ")
+                    };
+                    if !neural_query_text.trim().is_empty() {
+                        if let Ok(mut q_vec) = clap.encode_query(&neural_query_text) {
+                            let mut neg_vecs: Vec<[f32; CLAP_DIM]> = Vec::new();
+                            for neg in &negated_lower {
+                                if let Ok(nv) = clap.encode_query(neg) {
+                                    neg_vecs.push(nv);
+                                }
+                            }
+                            if !neg_vecs.is_empty() {
+                                for nv in &neg_vecs {
+                                    for i in 0..CLAP_DIM {
+                                        q_vec[i] -= 0.42 * nv[i];
+                                    }
+                                }
+                                let _ = neural_l2_normalize(&mut q_vec);
+                            }
+                            let nguard = self.ensure_neural_cache()?;
+                            if let Some(ncache) = nguard.as_ref() {
+                                let mut scored: Vec<(f32, u64, usize)> = Vec::new();
+                                for (idx, row) in ncache.rows.iter().enumerate() {
+                                    if !allowed_set.contains(row.root_id.as_str()) {
+                                        continue;
+                                    }
+                                    if !parsed.extensions.is_empty()
+                                        && !parsed
+                                            .extensions
+                                            .iter()
+                                            .any(|e| e.eq_ignore_ascii_case(&row.ext))
+                                    {
+                                        continue;
+                                    }
+                                    if !negated_lower.is_empty()
+                                        && negated_lower
+                                            .iter()
+                                            .any(|neg| row.neg_hay.contains(neg.as_str()))
+                                    {
+                                        continue;
+                                    }
+                                    if bpm_min.is_some() || bpm_max.is_some() {
+                                        let Some(b) = row.effective_bpm else {
+                                            continue;
+                                        };
+                                        if let Some(lo) = bpm_min {
+                                            if (b as f32) < lo {
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(hi) = bpm_max {
+                                            if (b as f32) > hi {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref kf_norm) = key_filter_norm {
+                                        if row.canonical_key.as_deref() != Some(kf_norm.as_str()) {
+                                            continue;
+                                        }
+                                    }
+                                    if !neg_vecs.is_empty() {
+                                        let violates_neg = neg_vecs.iter().any(|nv| {
+                                            row.windows
+                                                .iter()
+                                                .any(|w| neural_cosine(&w.vec, nv) >= 0.28)
+                                        });
+                                        if violates_neg {
+                                            continue;
+                                        }
+                                    }
+                                    let mut best_s = f32::NEG_INFINITY;
+                                    let mut best_ms = 0u64;
+                                    for w in &row.windows {
+                                        let s = neural_cosine(&q_vec, &w.vec);
+                                        if s > best_s {
+                                            best_s = s;
+                                            best_ms = w.start_ms;
+                                        }
+                                    }
+                                    if best_s >= 0.16 {
+                                        scored.push((best_s, best_ms, idx));
+                                    }
+                                }
+                                if !scored.is_empty() {
+                                    scored.sort_by(|a, b| {
+                                        b.0.partial_cmp(&a.0)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                            .then_with(|| {
+                                                ncache.rows[a.2]
+                                                    .revision_id
+                                                    .cmp(&ncache.rows[b.2].revision_id)
+                                            })
+                                    });
+                                    let top_score = scored[0].0;
+                                    let cutoff = (top_score - 0.18).max(0.16);
+                                    scored.retain(|(s, _, _)| *s >= cutoff);
+                                    scored.truncate(100);
+
+                                    let mut clap_hits = Vec::with_capacity(scored.len());
+                                    for (s, start_ms, idx) in scored {
+                                        let rev = ncache.rows[idx].revision_id.clone();
+                                        let pct = (s * 100.0).round().clamp(0.0, 100.0) as i32;
+                                        let reason = if start_ms >= 1000 {
+                                            let sec = start_ms / 1000;
+                                            format!(
+                                                "neural:clap ({pct}% @ {}:{:02})",
+                                                sec / 60,
+                                                sec % 60
+                                            )
+                                        } else {
+                                            format!("neural:clap ({pct}%)")
+                                        };
+                                        reasons_by_rev
+                                            .entry(rev.clone())
+                                            .or_default()
+                                            .push(reason.clone());
+                                        clap_hits.push(RankedHit {
+                                            revision_id: rev,
+                                            segment_id: None,
+                                            locator: if start_ms >= 1000 {
+                                                Some(json!({ "start_ms": start_ms }))
+                                            } else {
+                                                None
+                                            },
+                                            score: s as f64,
+                                            reason,
+                                        });
+                                    }
+                                    if !clap_hits.is_empty() {
+                                        neural_route_fired = true;
+                                        routes.push(RouteInput {
+                                            name: "neural_clap".into(),
+                                            weight: 2.6,
+                                            hits: clap_hits,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Route 3B: Physical Acoustic DSP Search (in-memory zero-JSON cache!)
+            // Acts as high-speed physical fallback when CLAP isn't installed and adds
+            // physical BPM/key/envelope corroboration alongside CLAP.
             if sem_q.has_signal() && !parsed.is_literal_id {
                 let guard = self.ensure_semantic_cache()?;
                 if let Some(cache) = guard.as_ref() {
@@ -1239,7 +1816,9 @@ impl Broker {
                                 reason: first_reason,
                             });
                         }
-                        let sem_weight = if sem_q.residual_text.trim().is_empty() {
+                        let sem_weight = if neural_route_fired {
+                            0.65
+                        } else if sem_q.residual_text.trim().is_empty() {
                             1.85
                         } else {
                             0.55
@@ -1252,6 +1831,145 @@ impl Broker {
                     }
                 }
                 sem_cache_guard = Some(guard);
+            }
+
+            // Route 3C: Real EmbeddingGemma 2 Multimodal Search (768-d unified Text + Image + PDF + Audio!)
+            if !parsed.is_literal_id {
+                if let Some(gemma) = self.models.as_ref().and_then(|m| m.gemma()) {
+                    let gemma_query_text = if !parsed.exact_phrases.is_empty() {
+                        parsed.exact_phrases.join(" ")
+                    } else if !effective_terms.is_empty() {
+                        effective_terms.join(" ")
+                    } else {
+                        parsed.terms.join(" ")
+                    };
+                    if !gemma_query_text.trim().is_empty() {
+                        if let Ok(mut q_vec) = gemma.encode_query(&gemma_query_text) {
+                            let mut neg_vecs: Vec<[f32; GEMMA_DIM]> = Vec::new();
+                            for neg in &negated_lower {
+                                if let Ok(nv) = gemma.encode_query(neg) {
+                                    neg_vecs.push(nv);
+                                }
+                            }
+                            if !neg_vecs.is_empty() {
+                                for nv in &neg_vecs {
+                                    for i in 0..GEMMA_DIM {
+                                        q_vec[i] -= 0.35 * nv[i];
+                                    }
+                                }
+                                let _ = gemma_l2_normalize(&mut q_vec);
+                            }
+                            let gguard = self.ensure_gemma_cache()?;
+                            if let Some(gcache) = gguard.as_ref() {
+                                let mut scored: Vec<(f32, usize)> = Vec::new();
+                                for (idx, row) in gcache.rows.iter().enumerate() {
+                                    if !allowed_set.contains(row.root_id.as_str()) {
+                                        continue;
+                                    }
+                                    if let Some(ref kf) = kind_filter {
+                                        let matches_kind = row.kind == *kf
+                                            || (kf == "audio" && row.ext.eq_ignore_ascii_case("flp"));
+                                        if !matches_kind {
+                                            continue;
+                                        }
+                                    }
+                                    if !parsed.kinds.is_empty()
+                                        && !parsed.kinds.iter().any(|k| k == &row.kind)
+                                    {
+                                        continue;
+                                    }
+                                    if !parsed.extensions.is_empty()
+                                        && !parsed
+                                            .extensions
+                                            .iter()
+                                            .any(|e| e.eq_ignore_ascii_case(&row.ext))
+                                    {
+                                        continue;
+                                    }
+                                    if !negated_lower.is_empty()
+                                        && negated_lower
+                                            .iter()
+                                            .any(|neg| row.neg_hay.contains(neg.as_str()))
+                                    {
+                                        continue;
+                                    }
+                                    if bpm_min.is_some() || bpm_max.is_some() {
+                                        let Some(b) = row.effective_bpm else {
+                                            continue;
+                                        };
+                                        if let Some(lo) = bpm_min {
+                                            if (b as f32) < lo {
+                                                continue;
+                                            }
+                                        }
+                                        if let Some(hi) = bpm_max {
+                                            if (b as f32) > hi {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref kf_norm) = key_filter_norm {
+                                        if row.canonical_key.as_deref() != Some(kf_norm.as_str()) {
+                                            continue;
+                                        }
+                                    }
+                                    let s = gemma_cosine(&q_vec, &row.vec);
+                                    if !neg_vecs.is_empty() {
+                                        let violates_neg = neg_vecs
+                                            .iter()
+                                            .any(|nv| gemma_cosine(&row.vec, nv) > s + 0.04);
+                                        if violates_neg {
+                                            continue;
+                                        }
+                                    }
+                                    if s >= 0.58 {
+                                        scored.push((s, idx));
+                                    }
+                                }
+                                if !scored.is_empty() {
+                                    scored.sort_by(|a, b| {
+                                        b.0.partial_cmp(&a.0)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                            .then_with(|| {
+                                                gcache.rows[a.1]
+                                                    .revision_id
+                                                    .cmp(&gcache.rows[b.1].revision_id)
+                                            })
+                                    });
+                                    let top_score = scored[0].0;
+                                    let cutoff = (top_score - 0.14).max(0.58);
+                                    scored.retain(|(s, _)| *s >= cutoff);
+                                    scored.truncate(100);
+
+                                    let mut gemma_hits = Vec::with_capacity(scored.len());
+                                    for (s, idx) in scored {
+                                        let rev = gcache.rows[idx].revision_id.clone();
+                                        let pct = (s * 100.0).round().clamp(0.0, 100.0) as i32;
+                                        let reason = format!("neural:gemma ({pct}%)");
+                                        reasons_by_rev
+                                            .entry(rev.clone())
+                                            .or_default()
+                                            .push(reason.clone());
+                                        gemma_hits.push(RankedHit {
+                                            revision_id: rev,
+                                            segment_id: None,
+                                            locator: None,
+                                            score: s as f64,
+                                            reason,
+                                        });
+                                    }
+                                    if !gemma_hits.is_empty() {
+                                        routes.push(RouteInput {
+                                            name: "neural_gemma".into(),
+                                            weight: if neural_route_fired { 1.85 } else { 2.45 },
+                                            hits: gemma_hits,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Route 4: Typo-tolerant fuzzy fallback across live names & segments when lexical hits are sparse
@@ -1712,17 +2430,49 @@ impl Broker {
                 query_ms: start.elapsed().as_secs_f64() * 1000.0,
             });
         };
-        let Some(src_af) = self.catalog.get_audio_features(src_digest)? else {
+        let top_k = limit.clamp(1, 50);
+        let src_timbre = self
+            .catalog
+            .get_audio_features(src_digest)?
+            .and_then(|af| af.timbre_vec)
+            .and_then(|b| decode_timbre_bytes(&b));
+        let Some(src_vec) = src_timbre else {
+            // Multimodal similarity fallback via EmbeddingGemma 2 (images, PDFs, documents)
+            let allowed_set: HashSet<&str> = allowed.iter().map(|s| s.as_str()).collect();
+            let gguard = self.ensure_gemma_cache()?;
+            let mut items = Vec::new();
+            if let Some(gcache) = gguard.as_ref() {
+                if let Some(&src_idx) = gcache.by_rev.get(revision_id) {
+                    let src_g = gcache.rows[src_idx].vec;
+                    let mut scored: Vec<(String, f32)> = gcache
+                        .rows
+                        .iter()
+                        .filter(|r| {
+                            r.revision_id != revision_id
+                                && allowed_set.contains(r.root_id.as_str())
+                        })
+                        .map(|r| (r.revision_id.clone(), gemma_cosine(&src_g, &r.vec)))
+                        .collect();
+                    scored.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    scored.truncate(top_k);
+                    drop(gguard);
+                    for (rid, sim) in scored {
+                        if let Some(mut dto) = self.hydrate_item(&rid, grant, allowed)? {
+                            let s = sim.clamp(0.0, 1.0);
+                            dto.similarity = Some(s);
+                            dto.why = vec![format!("gemma:{:.0}%", s * 100.0)];
+                            items.push(dto);
+                        }
+                    }
+                }
+            }
             return Ok(SimilarResponse {
                 source_revision_id: revision_id.into(),
-                items: vec![],
-                query_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
-        };
-        let Some(src_vec) = src_af.timbre_vec.as_deref().and_then(decode_timbre_bytes) else {
-            return Ok(SimilarResponse {
-                source_revision_id: revision_id.into(),
-                items: vec![],
+                items,
                 query_ms: start.elapsed().as_secs_f64() * 1000.0,
             });
         };
@@ -1749,13 +2499,44 @@ impl Broker {
         }
         let borrowed: Vec<(&str, [f32; DIMENSIONS])> =
             owned.iter().map(|(id, v)| (id.as_str(), *v)).collect();
-        let top = top_k_similar(&src_vec, &borrowed, limit.clamp(1, 50));
+        let mut ranked: Vec<(String, f32, bool)> = top_k_similar(&src_vec, &borrowed, (top_k * 2).min(100))
+            .into_iter()
+            .map(|(rid, s)| (rid, s, false))
+            .collect();
+
+        // Blend 512-d CLAP neural audio similarity (40%) with 90-d DSP timbre (60%)
+        // when neural embeddings are present for both source and candidate.
+        if let Ok(nguard) = self.ensure_neural_cache() {
+            if let Some(ncache) = nguard.as_ref() {
+                if let Some(&src_idx) = ncache.by_rev.get(revision_id) {
+                    let src_wins = &ncache.rows[src_idx].windows;
+                    for (rid, score, blended) in &mut ranked {
+                        if let Some(&cand_idx) = ncache.by_rev.get(rid.as_str()) {
+                            let mut best_neural = 0.0f32;
+                            for sw in src_wins {
+                                for cw in &ncache.rows[cand_idx].windows {
+                                    best_neural = best_neural.max(neural_cosine(&sw.vec, &cw.vec));
+                                }
+                            }
+                            *score = (0.60 * *score + 0.40 * best_neural.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                            *blended = true;
+                        }
+                    }
+                    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                }
+            }
+        }
+        ranked.truncate(top_k);
 
         let mut items = Vec::new();
-        for (rid, score) in top {
+        for (rid, score, blended) in ranked {
             if let Some(mut dto) = self.hydrate_item(&rid, grant, allowed)? {
                 dto.similarity = Some(score);
-                dto.why = vec![format!("timbre:{:.0}%", (score * 100.0).clamp(0.0, 100.0))];
+                dto.why = vec![format!(
+                    "{}:{:.0}%",
+                    if blended { "neural+timbre" } else { "timbre" },
+                    (score * 100.0).clamp(0.0, 100.0)
+                )];
                 items.push(dto);
             }
         }
@@ -1769,11 +2550,17 @@ impl Broker {
     pub fn preview_audio(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
         // Audio previews (and the app's image-preview route, which shares this
         // resolver) accept playable audio plus previewable image formats.
-        self.preview_checked(grant, revision_id, true, true)
+        self.preview_checked(grant, revision_id, true, true, false, false)
     }
 
     pub fn preview_file(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
-        self.preview_checked(grant, revision_id, false, true)
+        // Image previews plus inline PDF documents.
+        self.preview_checked(grant, revision_id, false, true, false, true)
+    }
+
+    pub fn preview_video(&self, grant: &Grant, revision_id: &str) -> Result<PreviewAudio> {
+        // Browser-streamable video containers with HTTP Range seeking.
+        self.preview_checked(grant, revision_id, false, false, true, false)
     }
 
     fn preview_checked(
@@ -1782,6 +2569,8 @@ impl Broker {
         revision_id: &str,
         allow_audio: bool,
         allow_images: bool,
+        allow_video: bool,
+        allow_documents: bool,
     ) -> Result<PreviewAudio> {
         if grant.revoked {
             return Err(BrokerError::Unavailable);
@@ -1814,7 +2603,9 @@ impl Broker {
             .unwrap_or("")
             .to_ascii_lowercase();
         let ext_permitted = (allow_audio && is_previewable_audio_ext(&ext))
-            || (allow_images && is_previewable_image_ext(&ext));
+            || (allow_images && is_previewable_image_ext(&ext))
+            || (allow_video && is_previewable_video_ext(&ext))
+            || (allow_documents && is_previewable_document_ext(&ext));
         if !ext_permitted {
             return Err(BrokerError::Unavailable);
         }
@@ -2026,7 +2817,7 @@ impl Broker {
                         } else {
                             serde_json::from_str::<TagsOnlyJson>(&descriptors_json)
                                 .ok()
-                                .map(|p| extract_top_acoustic_tags(&p.tags))
+                                .map(|p| extract_top_acoustic_tags(&p.tags, &p.neural_tags))
                                 .unwrap_or_default()
                         }
                     });
@@ -2071,7 +2862,9 @@ impl Broker {
         let ext_lc = ext.to_ascii_lowercase();
         let preview_url = if is_previewable_audio_ext(&ext_lc) {
             Some(format!("/api/v1/preview/audio/{rev_id}"))
-        } else if is_previewable_image_ext(&ext_lc) {
+        } else if is_previewable_video_ext(&ext_lc) {
+            Some(format!("/api/v1/preview/video/{rev_id}"))
+        } else if is_previewable_image_ext(&ext_lc) || is_previewable_document_ext(&ext_lc) {
             Some(format!("/api/v1/preview/file/{rev_id}"))
         } else {
             None
@@ -2189,6 +2982,20 @@ fn is_previewable_image_ext(ext: &str) -> bool {
     matches!(
         ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp"
+    )
+}
+
+fn is_previewable_video_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" | "ogv"
+    )
+}
+
+fn is_previewable_document_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "pdf"
     )
 }
 

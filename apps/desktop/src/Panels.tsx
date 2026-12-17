@@ -1,17 +1,31 @@
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import {
   Blocks,
   Box,
+  BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Eye,
   FileText,
   ArrowUpRight,
   Plug,
 } from "lucide-react";
-import { clock, describe, preview, useWorkspace, type Meta } from "./store";
+import {
+  available,
+  clock,
+  describe,
+  isPdf,
+  useWorkspace,
+  type Detail,
+  type Item,
+  type Meta,
+} from "./store";
 import { Preview } from "./Library";
 import { startTime } from "./Audio";
+import { VideoPlayer } from "./VideoPlayer";
+import { PdfViewer } from "./PdfViewer";
 import { SlideTabs } from "./fridae/SlideTabs";
 import { Grow } from "./fridae/MorphPane";
 import { FridaeSwitch } from "./fridae/Controls";
@@ -101,6 +115,66 @@ export function Extensions() {
                     ))}
                   </div>
                 </Grow>
+              </div>
+            );
+          })}
+
+          <div className="group">NEURAL MODELS</div>
+          {(status?.models ?? []).map((m) => {
+            const mb = Math.round(m.size_bytes / 1048576);
+            const isReady = m.status === "ready";
+            const isBusy = m.status === "downloading" || m.status === "loading";
+            const isPlanned = m.status === "planned" || !m.installable;
+            return (
+              <div className="line between" key={m.id}>
+                <div className="fill">
+                  <b>
+                    {m.name}{" "}
+                    <small style={{ display: "inline", marginLeft: 4 }}>
+                      {m.dim}-d · {mb} MB
+                    </small>
+                  </b>
+                  <small>
+                    {m.error
+                      ? `Error: ${m.error}`
+                      : m.status === "downloading"
+                        ? `Downloading (${Math.round(m.progress * 100)}%)…`
+                        : m.status === "loading"
+                          ? "Loading ONNX weights…"
+                          : m.description}
+                  </small>
+                </div>
+                <div className="row" style={{ gap: 8 }}>
+                  {isReady ? (
+                    <>
+                      <small style={{ color: "#7ce0a3" }}>Active</small>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void w.reindexNeural()}
+                      >
+                        {m.modality === "multimodal"
+                          ? "Re-index library"
+                          : "Re-index audio"}
+                      </button>
+                    </>
+                  ) : isPlanned ? (
+                    <small>Planned</small>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={isBusy}
+                      onClick={() => void w.installModel(m.id)}
+                    >
+                      {m.status === "downloading"
+                        ? `${Math.round(m.progress * 100)}%`
+                        : m.status === "loading"
+                          ? "Loading…"
+                          : `Install (${mb} MB)`}
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -374,43 +448,55 @@ function Tree({ nodes, depth = 0 }: { nodes: unknown; depth?: number }) {
 function Video({ tab }: { tab: string }) {
   const { item, info } = useWorkspace();
   const video = useRef<HTMLVideoElement>(null);
-  const [failed, fail] = useState(false);
-  const [time, tick] = useState(0),
-    [length, set] = useState(Number(item?.metadata.duration_ms || 0) / 1000);
+  const [time, tick] = useState(0);
+  const initialDuration = Number(item?.metadata?.duration_ms || 0) / 1000;
+  const [length, setLength] = useState(
+    Number.isFinite(initialDuration) && initialDuration > 0
+      ? initialDuration
+      : 0,
+  );
   if (!item) return null;
-  const src = preview(item);
+  const online = available(item);
   const segments =
     info?.segments.filter(
       (s) =>
-        tab === "Timeline" ||
-        (tab === "Shots"
-          ? /shot|scene|clip/
-          : tab === "Transcript"
-            ? /speech|transcript|word/
-            : /ocr|screen/
-        ).test(s.kind),
+        s.kind !== "name" &&
+        (tab === "Timeline" ||
+          (tab === "Shots"
+            ? /shot|scene|clip/
+            : tab === "Transcript"
+              ? /speech|transcript|word/
+              : /ocr|screen/
+          ).test(s.kind)),
     ) ?? [];
   const tracks = [...new Set(segments.map((s) => s.kind))];
   function seek(t: number) {
-    if (video.current) video.current.currentTime = t;
+    const el = video.current;
+    if (!el || !online) return;
+    const max =
+      Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : length || t;
+    const target = Math.max(0, Math.min(t, max));
+    try {
+      el.currentTime = target;
+    } catch {
+      // ignore seeking before metadata is ready
+    }
+    tick(target);
+    el.play().catch(() => {});
   }
   return (
     <>
-      <div className="scene">
-        {src &&
-        !failed &&
-        !/^(data:image)|\.(jpg|png|webp|jpeg)($|\?)/i.test(src) ? (
-          <video
-            onError={() => fail(true)}
-            ref={video}
-            controls
-            src={src}
-            onTimeUpdate={(e) => tick(e.currentTarget.currentTime)}
-            onLoadedMetadata={(e) => set(e.currentTarget.duration)}
-          />
-        ) : (
-          <Preview item={item} />
-        )}
+      <div className="scene video-scene">
+        <VideoPlayer
+          item={item}
+          videoRef={video}
+          onTimeChange={tick}
+          onDurationChange={(d) => {
+            if (Number.isFinite(d) && d > 0) setLength(d);
+          }}
+        />
       </div>
       <div className="between">
         <small className="blue">
@@ -434,17 +520,23 @@ function Video({ tab }: { tab: string }) {
                       <button
                         key={s.id}
                         title={s.summary}
+                        disabled={!online}
                         onClick={() => seek(t)}
                         style={{
                           left: (100 * t) / length + "%",
-                          width: (100 * (end - t)) / length + "%",
+                          width: Math.max(0.5, (100 * (end - t)) / length) + "%",
                         }}
                       >
                         {s.summary}
                       </button>
                     );
                   })}
-                <i style={{ left: (100 * time) / length + "%" }} />
+                <i
+                  style={{
+                    left:
+                      Math.min(100, Math.max(0, (100 * time) / length)) + "%",
+                  }}
+                />
               </div>
             </div>
           ))
@@ -454,7 +546,7 @@ function Video({ tab }: { tab: string }) {
               <button
                 className="nav"
                 key={s.id}
-                disabled={t == null || !src}
+                disabled={t == null || !online}
                 onClick={() => t != null && seek(t)}
               >
                 <small>{t != null && clock(t)}</small>
@@ -467,9 +559,301 @@ function Video({ tab }: { tab: string }) {
   );
 }
 
+type OutlineEntry = { title: string; page: number | null; level: number };
+
+function locatorText(locator: unknown): string {
+  if (typeof locator === "string") return locator;
+  if (locator && typeof locator === "object") {
+    const l = locator as Record<string, unknown>;
+    const p =
+      typeof l.page === "number"
+        ? l.page
+        : typeof l.page_number === "number"
+          ? l.page_number
+          : typeof l.page === "string"
+            ? l.page
+            : null;
+    if (p != null) return `page:${p}`;
+  }
+  return "";
+}
+
+function docLabel(locator: unknown): string {
+  const raw = locatorText(locator);
+  const page = raw.match(/^page:(\d+)/i);
+  if (page) return `Page ${page[1]}`;
+  const para = raw.match(/^para:(\d+)/i);
+  if (para) return `Paragraph ${para[1]}`;
+  const line = raw.match(/^line:(\d+)/i);
+  if (line) return `Line ${line[1]}`;
+  if (/^meta:title/i.test(raw)) return "Title";
+  if (/^meta:/i.test(raw))
+    return raw.replace(/^meta:/i, "").replace(/[_-]/g, " ");
+  return raw ? raw.replace(/[:_]/g, " ") : "Text";
+}
+
+function locatorPage(locator: unknown): number | null {
+  const raw = locatorText(locator);
+  const match = raw.match(/page:(\d+)/i);
+  if (match) {
+    const n = Number(match[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+function outlineFromItem(item: Item, info?: Detail): OutlineEntry[] {
+  const meta = item.metadata?.outline;
+  if (Array.isArray(meta) && meta.length) {
+    return meta
+      .filter((o): o is Record<string, unknown> => !!o && typeof o === "object")
+      .map((o, i) => ({
+        title:
+          typeof o.title === "string" && o.title.trim()
+            ? o.title.trim()
+            : `Section ${i + 1}`,
+        page:
+          typeof o.page === "number" && Number.isFinite(o.page)
+            ? o.page
+            : null,
+        level:
+          typeof o.level === "number" && Number.isFinite(o.level)
+            ? Math.max(0, o.level)
+            : 0,
+      }));
+  }
+  return (info?.segments ?? [])
+    .filter((s) => s.kind === "outline")
+    .map((s, i) => {
+      let level = 0;
+      if (
+        s.locator &&
+        typeof s.locator === "object" &&
+        typeof (s.locator as Record<string, unknown>).level === "number"
+      )
+        level = Math.max(
+          0,
+          (s.locator as Record<string, number>).level,
+        );
+      return {
+        title: s.summary || `Section ${i + 1}`,
+        page: locatorPage(s.locator),
+        level,
+      };
+    });
+}
+
+function DocumentsView({
+  item,
+  info,
+  tab,
+  page,
+  onPageChange,
+  onShowPage,
+}: {
+  item: Item;
+  info?: Detail;
+  tab: string;
+  page: number;
+  onPageChange: (p: number) => void;
+  onShowPage: () => void;
+}) {
+  const { notify } = useWorkspace();
+  const [filter, setFilter] = useState("");
+  const [copied, setCopied] = useState(false);
+  const content = (info?.segments ?? []).filter(
+    (s) => s.kind !== "name" && s.kind !== "outline",
+  );
+  const textBlocks = content.filter((s) => s.summary && s.summary.trim());
+  const outline = outlineFromItem(item, info);
+  const needle = filter.trim().toLowerCase();
+  const filtered = needle
+    ? textBlocks.filter((s) =>
+        (s.summary + " " + docLabel(s.locator)).toLowerCase().includes(needle),
+      )
+    : textBlocks;
+
+  async function copyAll() {
+    const text = textBlocks
+      .map((s) => (isPdf(item) ? `${docLabel(s.locator)}\n${s.summary}` : s.summary))
+      .join("\n\n");
+    if (!text.trim()) {
+      notify("Nothing to copy");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      notify("Copied document text");
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      notify("Copy unavailable in this host");
+    }
+  }
+
+  if (tab === "Outline") {
+    return (
+      <div className="scene doc-scene">
+        {outline.length ? (
+          <div className="doc-outline" role="navigation" aria-label="Document outline">
+            {outline.map((o, i) => (
+              <button
+                type="button"
+                key={i}
+                className="doc-outline-item"
+                style={{ paddingLeft: 10 + Math.min(o.level, 6) * 16 }}
+                disabled={o.page == null}
+                title={o.page != null ? `Go to page ${o.page}` : o.title}
+                onClick={() => {
+                  if (o.page != null) onPageChange(o.page);
+                  onShowPage();
+                }}
+              >
+                <BookOpen />
+                <span className="doc-outline-title">{o.title}</span>
+                {o.page != null && (
+                  <span className="doc-outline-page">p. {o.page}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="doc-empty">
+            No outline or bookmarks in this document
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (tab === "Text") {
+    return (
+      <div className="scene doc-scene">
+        <div className="doc-text-view">
+          <div className="doc-text-head">
+            <small>
+              {filtered.length} {filtered.length === 1 ? "block" : "blocks"}
+              {needle && textBlocks.length !== filtered.length
+                ? ` of ${textBlocks.length}`
+                : ""}
+            </small>
+            <div className="row" style={{ gap: 8 }}>
+              <input
+                className="doc-filter-input"
+                aria-label="Filter text"
+                placeholder="Filter text…"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void copyAll()}
+                disabled={!textBlocks.length}
+              >
+                {copied ? <Check /> : <Copy />}
+                {copied ? "Copied" : "Copy text"}
+              </button>
+            </div>
+          </div>
+          {filtered.length ? (
+            <div className="doc-text-body">
+              <div className="doc-flow">
+                {filtered.map((s) => {
+                  const pageNo = isPdf(item) ? locatorPage(s.locator) : null;
+                  return (
+                    <div className="doc-block" key={s.id}>
+                      <div className="doc-block-label between">
+                        <span>{docLabel(s.locator)}</span>
+                        {pageNo != null && available(item) && (
+                          <button
+                            type="button"
+                            className="doc-page-jump"
+                            onClick={() => {
+                              onPageChange(pageNo);
+                              onShowPage();
+                            }}
+                          >
+                            Open page
+                          </button>
+                        )}
+                      </div>
+                      <p className="doc-block-text">{s.summary}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="doc-empty">
+              {textBlocks.length
+                ? "No text matches this filter."
+                : "No readable text was extracted from this document."}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (isPdf(item) && available(item)) {
+    return (
+      <div className="scene doc-scene">
+        <PdfViewer
+          item={item}
+          page={page}
+          onPageChange={onPageChange}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="scene doc-scene">
+      <div className="doc-text-view">
+        <div className="doc-text-head">
+          <div className="row" style={{ gap: 8, minWidth: 0 }}>
+            <FileText />
+            <b className="truncate">{item.display_name}</b>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void copyAll()}
+            disabled={!textBlocks.length}
+          >
+            {copied ? <Check /> : <Copy />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+        {textBlocks.length ? (
+          <div className="doc-text-body">
+            <div className="doc-flow">
+              {textBlocks.map((s) => (
+                <div className="doc-block" key={s.id}>
+                  <div className="doc-block-label">{docLabel(s.locator)}</div>
+                  <p className="doc-block-text">{s.summary}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="doc-empty">
+            No readable text was extracted from this document.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function Media() {
   const { panel, item, info } = useWorkspace();
   const [index, choose] = useState(0);
+  const [docPage, setDocPage] = useState(1);
+  useEffect(() => {
+    setDocPage(1);
+  }, [item?.revision_id]);
   const panelTabs = tabs[panel] ?? [];
   const tab = panelTabs[index] ?? panelTabs[0],
     m = item?.metadata ?? {};
@@ -482,10 +866,7 @@ export function Media() {
         ? index === 2
           ? m.colors
           : m.layers
-        : info?.segments
-            .filter((s) => tab !== "Outline" || /heading|outline/.test(s.kind))
-            .map((s) => s.summary);
-  const src = item && preview(item);
+        : [];
   return (
     <>
       <div className="tools">
@@ -499,25 +880,32 @@ export function Media() {
         <small className="truncate">{item?.display_name}</small>
       </div>
       {item && (
-        <div className="media fr-arrive">
+        <div
+          className={
+            "media fr-arrive" +
+            (panel === "Documents"
+              ? " media-documents"
+              : panel === "Video"
+                ? " media-video"
+                : "")
+          }
+        >
           {panel === "Video" ? (
             <Video key={item.revision_id} tab={tab} />
+          ) : panel === "Documents" ? (
+            <DocumentsView
+              key={item.revision_id}
+              item={item}
+              info={info}
+              tab={tab}
+              page={docPage}
+              onPageChange={setDocPage}
+              onShowPage={() => choose(0)}
+            />
           ) : (
             <>
               <div className="scene">
-                {panel === "Documents" && (index || !src) ? (
-                  <article>
-                    <FileText /> <b>{item.display_name}</b>
-                    <p>
-                      {describe(
-                        (index !== 2 && m.text) ||
-                          (Array.isArray(entries) ? entries.join("\n") : ""),
-                      )}
-                    </p>
-                  </article>
-                ) : (
-                  <Preview item={item} wire={tab === "Wireframe"} />
-                )}
+                <Preview item={item} wire={tab === "Wireframe"} />
               </div>
               {panel === "3D" ? (
                 <>

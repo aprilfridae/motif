@@ -82,6 +82,7 @@ struct AppState {
     events: Arc<EventBus>,
     ui_sync: Arc<UiSyncManager>,
     updater: Arc<UpdateManager>,
+    models: Arc<neural::ModelManager>,
     live_watch: Option<Arc<LiveWatchManager>>,
     transcode_cache: Arc<audio_stream::TranscodeCache>,
 }
@@ -219,6 +220,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 obj.insert("version".into(), json!(APP_VERSION));
                 obj.insert("update".into(), state.updater.state());
                 obj.insert("ui_sync".into(), state.ui_sync.state());
+                obj.insert("models".into(), json!(state.models.statuses()));
             }
             Json(val).into_response()
         }
@@ -313,26 +315,10 @@ async fn get_audio_similar(
     }
 }
 
-fn image_mime(path: &std::path::Path) -> Option<&'static str> {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
-        Some("webp") => Some("image/webp"),
-        Some("gif") => Some("image/gif"),
-        Some("svg") => Some("image/svg+xml"),
-        Some("bmp") => Some("image/bmp"),
-        _ => None,
-    }
-}
-
 async fn get_preview_file(
     State(state): State<Arc<AppState>>,
     AxumPath(revision_id): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Response {
     let preview = {
         let broker = state.broker.lock().unwrap();
@@ -340,14 +326,27 @@ async fn get_preview_file(
             Ok(g) => g,
             Err(e) => return map_err(e).into_response(),
         };
-        match broker.preview_audio(&grant, &revision_id) {
+        match broker.preview_file(&grant, &revision_id) {
             Ok(p) => p,
             Err(e) => return map_err(e).into_response(),
         }
     };
-    let Some(mime) = image_mime(&preview.file_path) else {
+    let Some(mime) = audio_stream::preview_file_mime_for_path(&preview.file_path) else {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported preview").into_response();
     };
+    if mime == "application/pdf" {
+        let range_str = headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        return audio_stream::stream_media_file(
+            &preview.file_path,
+            mime,
+            range_str.as_deref(),
+            true,
+        )
+        .await;
+    }
     let Ok(meta) = std::fs::metadata(&preview.file_path) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response();
     };
@@ -365,6 +364,32 @@ async fn get_preview_file(
         .header(header::CONTENT_LENGTH, buf.len().to_string())
         .body(axum::body::Body::from(buf))
         .unwrap()
+}
+
+async fn get_preview_video(
+    State(state): State<Arc<AppState>>,
+    AxumPath(revision_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let preview = {
+        let broker = state.broker.lock().unwrap();
+        let grant = match broker.desktop_grant() {
+            Ok(g) => g,
+            Err(e) => return map_err(e).into_response(),
+        };
+        match broker.preview_video(&grant, &revision_id) {
+            Ok(p) => p,
+            Err(e) => return map_err(e).into_response(),
+        }
+    };
+    let Some(mime) = audio_stream::video_mime_for_path(&preview.file_path) else {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported video").into_response();
+    };
+    let range_str = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    audio_stream::stream_audio_file(&preview.file_path, mime, range_str.as_deref()).await
 }
 
 async fn get_local_suggestions(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -593,6 +618,67 @@ async fn post_root_enroll(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ModelInstallBody {
+    #[serde(default)]
+    model_id: String,
+}
+
+async fn get_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "models": state.models.statuses() }))
+}
+
+async fn post_models_install(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ModelInstallBody>,
+) -> impl IntoResponse {
+    let target = if body.model_id.is_empty() {
+        neural::CLAP_MODEL_ID.to_string()
+    } else {
+        body.model_id
+    };
+    if target != neural::CLAP_MODEL_ID && target != neural::GEMMA_MODEL_ID {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "unsupported model pack" })),
+        )
+            .into_response();
+    }
+    let models = Arc::clone(&state.models);
+    let broker_arc = Arc::clone(&state.broker);
+    let events = Arc::clone(&state.events);
+    tokio::task::spawn_blocking(move || {
+        let _ = models.install_model_blocking(&target);
+        events.emit("model_status", json!({ "models": models.statuses() }));
+        if let Ok(broker) = broker_arc.lock() {
+            let embedded = if target == neural::GEMMA_MODEL_ID {
+                broker.index_missing_gemma_multimodal().unwrap_or(0)
+            } else {
+                broker.index_missing_neural_audio().unwrap_or(0)
+            };
+            if embedded > 0 {
+                events.emit("catalog_changed", json!({ "neural_embedded": embedded }));
+            }
+        }
+    });
+    Json(json!({ "ok": true, "models": state.models.statuses() })).into_response()
+}
+
+async fn post_models_reindex(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let broker_arc = Arc::clone(&state.broker);
+    let events = Arc::clone(&state.events);
+    tokio::task::spawn_blocking(move || {
+        if let Ok(broker) = broker_arc.lock() {
+            if let Ok(n) = broker.index_missing_all_neural() {
+                if n > 0 {
+                    events.emit("catalog_changed", json!({ "neural_embedded": n }));
+                }
+            }
+        }
+    });
+    Json(json!({ "ok": true, "models": state.models.statuses() }))
+}
+
 async fn post_indexing_pause(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PauseBody>,
@@ -630,7 +716,7 @@ fn static_mime_type(rel: &str) -> &'static str {
     let low = rel.to_ascii_lowercase();
     if low.ends_with(".html") {
         "text/html; charset=utf-8"
-    } else if low.ends_with(".js") {
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
         "application/javascript; charset=utf-8"
     } else if low.ends_with(".css") {
         "text/css; charset=utf-8"
@@ -902,6 +988,13 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         .data_dir
         .clone()
         .or_else(|| cfg.db_path.as_ref().and_then(|p| p.parent().map(PathBuf::from)));
+    let models_dir = std::env::var_os("MOTIF_MODELS_DIR")
+        .map(PathBuf::from)
+        .or_else(|| effective_data_dir.as_ref().map(|d| d.join("models")))
+        .unwrap_or_else(|| std::env::temp_dir().join("motif-models"));
+    let models = neural::ModelManager::new(models_dir);
+    let mut broker = broker;
+    broker.set_models(Arc::clone(&models));
     let config = Arc::new(ConfigStore::open(effective_data_dir.as_deref()));
     let events = Arc::new(EventBus::new());
     let ui_sync = UiSyncManager::new(
@@ -924,6 +1017,44 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
     let live_watch = if cfg.start_background_tasks {
         ui_sync.spawn_watcher();
         updater.spawn_background_checker();
+        // When neural model weights are already on disk, backfill un-embedded items once loaded.
+        let m_bg = Arc::clone(&models);
+        let b_bg = Arc::clone(&broker_arc);
+        let e_bg = Arc::clone(&events);
+        std::thread::spawn(move || {
+            let mut clap_done = false;
+            let mut gemma_done = false;
+            for _ in 0..120 {
+                if !clap_done && m_bg.clap().is_some() {
+                    clap_done = true;
+                    e_bg.emit("model_status", json!({ "models": m_bg.statuses() }));
+                    if let Ok(b) = b_bg.lock() {
+                        if let Ok(n) = b.index_missing_neural_audio() {
+                            if n > 0 {
+                                e_bg.emit("catalog_changed", json!({ "neural_embedded": n }));
+                            }
+                        }
+                    }
+                }
+                if !gemma_done && m_bg.gemma().is_some() {
+                    gemma_done = true;
+                    e_bg.emit("model_status", json!({ "models": m_bg.statuses() }));
+                    if let Ok(b) = b_bg.lock() {
+                        if let Ok(n) = b.index_missing_gemma_multimodal() {
+                            if n > 0 {
+                                e_bg.emit("catalog_changed", json!({ "neural_embedded": n }));
+                            }
+                        }
+                    }
+                }
+                let statuses = m_bg.statuses();
+                let any_loading = statuses.iter().any(|s| s.status == "loading");
+                if (clap_done && gemma_done) || (!any_loading && (clap_done || gemma_done)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
         let lw = LiveWatchManager::start(Arc::clone(&broker_arc), Arc::clone(&events));
         Some(lw)
     } else {
@@ -935,6 +1066,7 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         events,
         ui_sync,
         updater,
+        models,
         live_watch,
         transcode_cache: Arc::new(audio_stream::TranscodeCache::new(8)),
     });
@@ -943,6 +1075,9 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
     let api = Router::new()
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/events", get(get_events))
+        .route("/api/v1/models", get(get_models))
+        .route("/api/v1/models/install", post(post_models_install))
+        .route("/api/v1/models/reindex", post(post_models_reindex))
         .route("/api/v1/ui-sync", get(get_ui_sync_state).post(post_ui_sync))
         .route("/api/v1/ui-sync/manifest", get(get_ui_sync_manifest))
         .route("/api/v1/ui-sync/file", get(get_ui_sync_file))
@@ -957,6 +1092,7 @@ pub fn build_router(cfg: &ServiceConfig) -> Result<Router, BrokerError> {
         .route("/api/v1/links/decision", post(post_link_decision))
         .route("/api/v1/audio/similar/{revision_id}", get(get_audio_similar))
         .route("/api/v1/preview/audio/{revision_id}", get(get_preview_audio))
+        .route("/api/v1/preview/video/{revision_id}", get(get_preview_video))
         .route("/api/v1/preview/file/{revision_id}", get(get_preview_file))
         .route("/api/v1/roots/scan", post(post_roots_scan))
         .route("/api/v1/roots/enroll", post(post_root_enroll))
@@ -1045,4 +1181,26 @@ pub async fn run_server(cfg: ServiceConfig) -> Result<(), Box<dyn std::error::Er
     eprintln!("motifd listening on http://{addr}");
     serve_router(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_mime_type_serves_mjs_workers_as_javascript() {
+        assert_eq!(
+            static_mime_type("assets/pdf.worker.min.mjs"),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            static_mime_type("assets/app.js"),
+            "application/javascript; charset=utf-8"
+        );
+        assert_eq!(static_mime_type("assets/app.css"), "text/css; charset=utf-8");
+        assert_eq!(
+            static_mime_type("assets/pdf.worker.min.mjs".to_ascii_uppercase().as_str()),
+            "application/javascript; charset=utf-8"
+        );
+    }
 }

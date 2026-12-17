@@ -9,6 +9,8 @@ catalog = { path = "../catalog" }
 flate2 = "1"
 hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+lopdf = { version = "0.34", default-features = false, features = ["chrono_time", "nom_parser"] }
+neural = { path = "../neural" }
 query = { path = "../query" }
 rayon = "1.10"
 reader-api = { path = "../reader-api" }

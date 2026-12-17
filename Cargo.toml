@@ -5,6 +5,7 @@ members = [
     "crates/reader-api",
     "crates/watch",
     "crates/query",
+    "crates/neural",
     "crates/jobs",
     "crates/broker",
     "crates/lineage",

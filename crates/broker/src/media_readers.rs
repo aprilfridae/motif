@@ -1,14 +1,21 @@
 //! Pure-Rust design and document readers: raster (PNG/JPEG/WebP/GIF/BMP),
 //! SVG, Photoshop PSD, and PDF metadata/text extraction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
-const MAX_PDF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PDF_PAGES: usize = 500;
+const MAX_PDF_PAGE_TEXT_BYTES: usize = 64 * 1024;
+const MAX_PDF_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PDF_OUTLINE_DEPTH: usize = 6;
+const MAX_PDF_OUTLINE_ENTRIES: usize = 500;
 const MAX_SVG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PSD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RASTER_BYTES: u64 = 32 * 1024 * 1024;
@@ -60,12 +67,36 @@ pub struct PdfPageText {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PdfOutlineItem {
+    pub title: String,
+    pub page: Option<usize>,
+    pub level: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PdfExtract {
     pub page_count: usize,
     pub encrypted: bool,
     pub title: Option<String>,
     pub author: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
     pub pages: Vec<PdfPageText>,
+    #[serde(default)]
+    pub outline: Vec<PdfOutlineItem>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VideoExtract {
+    pub duration_ms: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub container: String,
+    pub title: Option<String>,
+    pub playable_in_browser: bool,
     pub warnings: Vec<String>,
 }
 
@@ -81,7 +112,21 @@ pub fn extract_design(path: &Path, ext_lower: &str) -> Option<DesignExtract> {
 
 pub fn extract_pdf(path: &Path) -> Option<PdfExtract> {
     let data = read_file_capped(path, MAX_PDF_BYTES)?;
-    parse_pdf(&data)
+    let first_non_ws = data
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(data.len());
+    if !data
+        .get(first_non_ws..)
+        .map(|rest| rest.starts_with(b"%PDF-"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    match extract_pdf_deep(&data) {
+        Some(out) => Some(out),
+        None => parse_pdf(&data),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +968,558 @@ fn parse_psd_luni(block: &[u8]) -> Option<String> {
 
 const MAX_DECOMPRESSED_STREAM: usize = 4 * 1024 * 1024;
 const MAX_AGGREGATE_DECOMPRESSED: usize = 8 * 1024 * 1024;
+
+fn push_pdf_warning(warnings: &mut Vec<String>, msg: impl Into<String>) {
+    let msg = msg.into();
+    if warnings.len() < 64 && !warnings.iter().any(|w| w == &msg) {
+        warnings.push(msg);
+    }
+}
+
+fn extract_pdf_deep(data: &[u8]) -> Option<PdfExtract> {
+    let loaded = catch_unwind(AssertUnwindSafe(|| Document::load_mem(data)));
+    let doc = match loaded {
+        Ok(Ok(doc)) => doc,
+        _ => return None,
+    };
+
+    let mut out = PdfExtract::default();
+    out.encrypted = doc.is_encrypted() || contains_name_token(data, b"/Encrypt");
+
+    let pages_map = catch_unwind(AssertUnwindSafe(|| doc.get_pages())).unwrap_or_default();
+    let total_pages = pages_map.len();
+    out.page_count = total_pages.min(MAX_PDF_PAGES);
+    if total_pages > MAX_PDF_PAGES {
+        push_pdf_warning(
+            &mut out.warnings,
+            format!("PDF has {total_pages} pages; only the first {MAX_PDF_PAGES} were processed"),
+        );
+    }
+
+    if let Ok(info_obj) = doc.trailer.get(b"Info") {
+        if let Some(info) = pdf_resolve_dict(&doc, info_obj) {
+            out.title = pdf_info_string(&doc, info, b"Title");
+            out.author = pdf_info_string(&doc, info, b"Author");
+            out.subject = pdf_info_string(&doc, info, b"Subject");
+        }
+    }
+
+    if out.encrypted {
+        out.warnings
+            .push("PDF is encrypted; text extraction skipped".to_string());
+        if out.page_count == 0 {
+            out.warnings
+                .push("no pages detected in encrypted PDF".to_string());
+        }
+        return Some(out);
+    }
+
+    let mut pages_by_id: HashMap<ObjectId, usize> = HashMap::new();
+    for (page_num, page_id) in &pages_map {
+        pages_by_id.insert(*page_id, *page_num as usize);
+    }
+    out.outline = extract_pdf_outline(&doc, &pages_by_id, &mut out.warnings);
+
+    let mut total_text_bytes = 0usize;
+    let mut total_cap_warned = false;
+    for (page_num, page_id) in pages_map.iter().take(MAX_PDF_PAGES) {
+        if total_text_bytes >= MAX_PDF_TOTAL_TEXT_BYTES {
+            if !total_cap_warned {
+                push_pdf_warning(
+                    &mut out.warnings,
+                    "PDF extracted text exceeded 4 MiB total cap; remaining pages skipped",
+                );
+            }
+            break;
+        }
+        let page_numbers = [*page_num];
+        let mut extracted = match catch_unwind(AssertUnwindSafe(|| {
+            doc.extract_text(&page_numbers)
+        })) {
+            Ok(Ok(text)) => normalize_pdf_text(&text),
+            Ok(Err(_)) => {
+                push_pdf_warning(&mut out.warnings, "PDF page text extraction failed");
+                String::new()
+            }
+            Err(_) => {
+                push_pdf_warning(&mut out.warnings, "PDF page text extraction panicked");
+                String::new()
+            }
+        };
+
+        if extracted.is_empty() {
+            let content = catch_unwind(AssertUnwindSafe(|| doc.get_page_content(*page_id)))
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or_default();
+            let blocks = extract_pdf_bt_blocks(&content);
+            if !blocks.is_empty() {
+                extracted = normalize_pdf_text(&blocks.join("\n"));
+            }
+        }
+
+        if extracted.is_empty() && pdf_page_has_decompress_error(&doc, *page_id) {
+            push_pdf_warning(
+                &mut out.warnings,
+                "failed to decompress PDF page content stream",
+            );
+        }
+
+        if extracted.is_empty() {
+            continue;
+        }
+
+        if truncate_utf8(&mut extracted, MAX_PDF_PAGE_TEXT_BYTES) {
+            push_pdf_warning(
+                &mut out.warnings,
+                "PDF page text exceeded 64 KiB cap; truncated",
+            );
+        }
+        let remaining = MAX_PDF_TOTAL_TEXT_BYTES.saturating_sub(total_text_bytes);
+        if extracted.len() > remaining {
+            truncate_utf8(&mut extracted, remaining);
+            if !total_cap_warned {
+                push_pdf_warning(
+                    &mut out.warnings,
+                    "PDF extracted text exceeded 4 MiB total cap; truncated",
+                );
+                total_cap_warned = true;
+            }
+        }
+        if !extracted.is_empty() {
+            total_text_bytes += extracted.len();
+            out.pages.push(PdfPageText {
+                page_number: *page_num as usize,
+                text: extracted,
+            });
+        }
+    }
+
+    if out.page_count == 0 && out.pages.is_empty() {
+        push_pdf_warning(&mut out.warnings, "no pages detected in PDF");
+    }
+    Some(out)
+}
+
+fn pdf_resolve_object<'a>(
+    doc: &'a Document,
+    mut obj: &'a Object,
+    max_hops: usize,
+) -> Option<&'a Object> {
+    for _ in 0..max_hops {
+        match obj {
+            Object::Reference(id) => obj = doc.get_object(*id).ok()?,
+            _ => return Some(obj),
+        }
+    }
+    match obj {
+        Object::Reference(_) => None,
+        _ => Some(obj),
+    }
+}
+
+fn pdf_resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
+    pdf_resolve_object(doc, obj, 8).and_then(|resolved| resolved.as_dict().ok())
+}
+
+fn pdf_info_string(doc: &Document, info: &Dictionary, key: &[u8]) -> Option<String> {
+    let obj = pdf_resolve_object(doc, info.get(key).ok()?, 8)?;
+    let raw = match obj {
+        Object::String(bytes, _) => bytes,
+        _ => return None,
+    };
+    let decoded = decode_pdf_text_string(raw);
+    let trimmed = decoded
+        .trim_matches(|c: char| c.is_control() || c.is_whitespace())
+        .to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(2048).collect())
+    }
+}
+
+fn pdf_doc_encoding_char(b: u8) -> char {
+    match b {
+        0x18 => '\u{02D8}',
+        0x19 => '\u{02C7}',
+        0x1A => '\u{02C6}',
+        0x1B => '\u{02D9}',
+        0x1C => '\u{02DD}',
+        0x1D => '\u{02DB}',
+        0x1E => '\u{02DA}',
+        0x1F => '\u{02DC}',
+        0x80 => '\u{2022}',
+        0x81 => '\u{2020}',
+        0x82 => '\u{2021}',
+        0x83 => '\u{2026}',
+        0x84 => '\u{2014}',
+        0x85 => '\u{2013}',
+        0x86 => '\u{0192}',
+        0x87 => '\u{2044}',
+        0x88 => '\u{2039}',
+        0x89 => '\u{203A}',
+        0x8A => '\u{2212}',
+        0x8B => '\u{2030}',
+        0x8C => '\u{201E}',
+        0x8D => '\u{201C}',
+        0x8E => '\u{201D}',
+        0x8F => '\u{2018}',
+        0x90 => '\u{2019}',
+        0x91 => '\u{201A}',
+        0x92 => '\u{2122}',
+        0x93 => '\u{FB01}',
+        0x94 => '\u{FB02}',
+        0x95 => '\u{0141}',
+        0x96 => '\u{0152}',
+        0x97 => '\u{0160}',
+        0x98 => '\u{0178}',
+        0x99 => '\u{017D}',
+        0x9A => '\u{0131}',
+        0x9B => '\u{0142}',
+        0x9C => '\u{0153}',
+        0x9D => '\u{0161}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{FFFD}',
+        0xA0 => '\u{20AC}',
+        _ => char::from_u32(b as u32).unwrap_or('\u{FFFD}'),
+    }
+}
+
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let slice = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return s.to_string();
+    }
+    slice
+        .iter()
+        .map(|&b| {
+            if b == 0 {
+                '\0'
+            } else if b < 0x80 {
+                b as char
+            } else {
+                pdf_doc_encoding_char(b)
+            }
+        })
+        .filter(|&c| c != '\0')
+        .collect()
+}
+
+fn normalize_pdf_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch.is_control() {
+            if ch == '\t' {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_pdf_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in normalized.split('\n') {
+        let cleaned = normalize_pdf_line(raw_line);
+        if cleaned.is_empty() {
+            if lines.last().map(|l| !l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(cleaned);
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    s.truncate(idx);
+    true
+}
+
+fn pdf_page_has_decompress_error(doc: &Document, page_id: ObjectId) -> bool {
+    for stream_id in doc.get_page_contents(page_id) {
+        if let Ok(stream) = doc.get_object(stream_id).and_then(Object::as_stream) {
+            if stream.dict.get(b"Filter").is_ok() && stream.decompressed_content().is_err() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_pdf_outline(
+    doc: &Document,
+    pages_by_id: &HashMap<ObjectId, usize>,
+    warnings: &mut Vec<String>,
+) -> Vec<PdfOutlineItem> {
+    let mut items: Vec<PdfOutlineItem> = Vec::new();
+    let catalog = match catch_unwind(AssertUnwindSafe(|| doc.catalog())) {
+        Ok(Ok(cat)) => cat,
+        _ => return items,
+    };
+    let root_dict = match catalog
+        .get(b"Outlines")
+        .ok()
+        .and_then(|obj| pdf_resolve_dict(doc, obj))
+    {
+        Some(d) => d,
+        None => return items,
+    };
+    let first = match root_dict.get(b"First") {
+        Ok(obj) => obj,
+        Err(_) => return items,
+    };
+
+    let mut stack: Vec<(&Object, usize)> = vec![(first, 1)];
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut iterations = 0usize;
+    while let Some((raw, level)) = stack.pop() {
+        if items.len() >= MAX_PDF_OUTLINE_ENTRIES || iterations >= 4096 {
+            if !items.is_empty() {
+                push_pdf_warning(warnings, "PDF outline capped at 500 entries");
+            }
+            break;
+        }
+        iterations += 1;
+        if level > MAX_PDF_OUTLINE_DEPTH {
+            continue;
+        }
+        let (id_opt, resolved) = match raw {
+            Object::Reference(id) => match doc.get_object(*id) {
+                Ok(obj) => (Some(*id), obj),
+                Err(_) => continue,
+            },
+            other => (None, other),
+        };
+        if let Some(id) = id_opt {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        let dict = match resolved.as_dict() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        let title = dict
+            .get(b"Title")
+            .ok()
+            .and_then(|obj| pdf_resolve_object(doc, obj, 8))
+            .and_then(|obj| match obj {
+                Object::String(bytes, _) => Some(decode_pdf_text_string(bytes)),
+                _ => None,
+            })
+            .map(|s| {
+                normalize_pdf_line(&s)
+                    .trim_matches(|c: char| c.is_control())
+                    .chars()
+                    .take(512)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(title) = title {
+            let page = resolve_outline_page(doc, dict, pages_by_id);
+            items.push(PdfOutlineItem { title, page, level });
+        }
+        if let Ok(next) = dict.get(b"Next") {
+            stack.push((next, level));
+        }
+        if level < MAX_PDF_OUTLINE_DEPTH {
+            if let Ok(child) = dict.get(b"First") {
+                stack.push((child, level + 1));
+            }
+        }
+    }
+    items
+}
+
+fn resolve_outline_page(
+    doc: &Document,
+    dict: &Dictionary,
+    pages_by_id: &HashMap<ObjectId, usize>,
+) -> Option<usize> {
+    if let Ok(dest) = dict.get(b"Dest") {
+        if let Some(page) = resolve_pdf_destination(doc, dest, pages_by_id, 0) {
+            return Some(page);
+        }
+    }
+    if let Ok(action_obj) = dict.get(b"A") {
+        if let Some(action) = pdf_resolve_dict(doc, action_obj) {
+            let is_goto = action
+                .get(b"S")
+                .ok()
+                .and_then(|obj| pdf_resolve_object(doc, obj, 8))
+                .and_then(|obj| match obj {
+                    Object::Name(name) => std::str::from_utf8(name).ok(),
+                    _ => None,
+                })
+                .map(|name| name == "GoTo")
+                .unwrap_or(false);
+            if is_goto {
+                if let Ok(dest) = action.get(b"D") {
+                    if let Some(page) = resolve_pdf_destination(doc, dest, pages_by_id, 0) {
+                        return Some(page);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_pdf_destination(
+    doc: &Document,
+    raw: &Object,
+    pages_by_id: &HashMap<ObjectId, usize>,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 4 {
+        return None;
+    }
+    match raw {
+        Object::Array(items) => {
+            let first = items.first()?;
+            match first {
+                Object::Reference(id) => pages_by_id.get(id).copied(),
+                Object::Integer(idx) if *idx >= 0 => Some(*idx as usize + 1),
+                other => match pdf_resolve_object(doc, other, 8)? {
+                    Object::Reference(id) => pages_by_id.get(id).copied(),
+                    Object::Integer(idx) if *idx >= 0 => Some(*idx as usize + 1),
+                    _ => None,
+                },
+            }
+        }
+        Object::Integer(idx) if *idx >= 0 => Some(*idx as usize + 1),
+        Object::Name(name) => lookup_named_destination(doc, name, pages_by_id, depth + 1),
+        Object::String(bytes, _) => {
+            lookup_named_destination(doc, bytes, pages_by_id, depth + 1)
+        }
+        Object::Reference(_) => {
+            let resolved = pdf_resolve_object(doc, raw, 8)?;
+            resolve_pdf_destination(doc, resolved, pages_by_id, depth + 1)
+        }
+        Object::Dictionary(dict) => {
+            if let Ok(inner) = dict.get(b"D") {
+                resolve_pdf_destination(doc, inner, pages_by_id, depth + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lookup_named_destination(
+    doc: &Document,
+    key: &[u8],
+    pages_by_id: &HashMap<ObjectId, usize>,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 6 {
+        return None;
+    }
+    let catalog = doc.catalog().ok()?;
+    if let Ok(dests_obj) = catalog.get(b"Dests") {
+        if let Some(dests) = pdf_resolve_dict(doc, dests_obj) {
+            if let Ok(value) = dests.get(key) {
+                if let Some(page) = resolve_pdf_destination(doc, value, pages_by_id, depth + 1) {
+                    return Some(page);
+                }
+            }
+        }
+    }
+    let names_obj = catalog.get(b"Names").ok()?;
+    let names = pdf_resolve_dict(doc, names_obj)?;
+    let dests_obj = names.get(b"Dests").ok()?;
+    let mut stack: Vec<(&Object, usize)> = vec![(dests_obj, 0)];
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut iterations = 0usize;
+    while let Some((raw_node, node_depth)) = stack.pop() {
+        if iterations >= 512 || node_depth > 8 {
+            break;
+        }
+        iterations += 1;
+        let (id_opt, node) = match raw_node {
+            Object::Reference(id) => match doc.get_object(*id) {
+                Ok(obj) => (Some(*id), obj),
+                Err(_) => continue,
+            },
+            other => (None, other),
+        };
+        if let Some(id) = id_opt {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        let dict = match node.as_dict() {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        if let Ok(names_arr) = dict.get(b"Names").and_then(Object::as_array) {
+            let mut i = 0usize;
+            while i + 1 < names_arr.len() {
+                let matches_key = match &names_arr[i] {
+                    Object::String(bytes, _) => bytes.as_slice() == key,
+                    Object::Name(bytes) => bytes.as_slice() == key,
+                    _ => false,
+                };
+                if matches_key {
+                    if let Some(page) = resolve_pdf_destination(
+                        doc,
+                        &names_arr[i + 1],
+                        pages_by_id,
+                        depth + 1,
+                    ) {
+                        return Some(page);
+                    }
+                }
+                i += 2;
+            }
+        }
+        if let Ok(kids) = dict.get(b"Kids").and_then(Object::as_array) {
+            for kid in kids {
+                stack.push((kid, node_depth + 1));
+            }
+        }
+    }
+    None
+}
 
 fn parse_pdf(data: &[u8]) -> Option<PdfExtract> {
     let first_non_ws = data
@@ -1791,4 +2388,1338 @@ fn extract_text_ops(block: &[u8]) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Video container metadata (pure Rust, bounded seeks)
+// ---------------------------------------------------------------------------
+
+const MAX_VIDEO_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_VIDEO_ITERATIONS: usize = 4096;
+const MAX_VIDEO_DEPTH: usize = 16;
+const MAX_EBML_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+struct BoundedFile {
+    file: fs::File,
+    len: u64,
+    bytes_read: u64,
+    operations: usize,
+    budget_exceeded: bool,
+}
+
+impl BoundedFile {
+    fn open(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        Some(Self {
+            file,
+            len: meta.len(),
+            bytes_read: 0,
+            operations: 0,
+            budget_exceeded: false,
+        })
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.operations >= MAX_VIDEO_ITERATIONS || self.budget_exceeded {
+            return false;
+        }
+        self.operations += 1;
+        true
+    }
+
+    fn read_at(&mut self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let end = offset.checked_add(len as u64)?;
+        if end > self.len {
+            return None;
+        }
+        let new_total = self.bytes_read.checked_add(len as u64)?;
+        if new_total > MAX_VIDEO_READ_BYTES {
+            self.budget_exceeded = true;
+            return None;
+        }
+        self.file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len];
+        self.file.read_exact(&mut buf).ok()?;
+        self.bytes_read = new_total;
+        Some(buf)
+    }
+
+    fn read_up_to(&mut self, start: u64, end: u64, max_len: usize) -> Option<Vec<u8>> {
+        if start >= end {
+            return None;
+        }
+        let len = (end.saturating_sub(start)).min(max_len as u64) as usize;
+        if len == 0 {
+            return None;
+        }
+        self.read_at(start, len)
+    }
+}
+
+pub fn extract_video(path: &Path, ext_lower: &str) -> Option<VideoExtract> {
+    let ext = ext_lower.trim_start_matches('.').to_ascii_lowercase();
+    let mut reader = BoundedFile::open(path)?;
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" => Some(extract_iso_bmff(&mut reader, &ext)),
+        "webm" | "mkv" => Some(extract_ebml(&mut reader, &ext)),
+        "avi" => Some(VideoExtract {
+            container: "AVI".to_string(),
+            playable_in_browser: false,
+            ..Default::default()
+        }),
+        "ogv" => Some(VideoExtract {
+            container: "Ogg".to_string(),
+            playable_in_browser: false,
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IsoBox {
+    start: u64,
+    header_size: u64,
+    size: u64,
+    kind: [u8; 4],
+}
+
+impl IsoBox {
+    fn content_start(&self) -> u64 {
+        self.start + self.header_size
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.size
+    }
+}
+
+fn read_iso_box(reader: &mut BoundedFile, pos: u64, limit: u64) -> Option<IsoBox> {
+    if pos.checked_add(8)? > limit {
+        return None;
+    }
+    let header = reader.read_at(pos, 8)?;
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+    let mut kind = [0u8; 4];
+    kind.copy_from_slice(&header[4..8]);
+    let mut header_size = 8u64;
+    let declared_size = if size32 == 1 {
+        header_size = 16;
+        let ext = reader.read_at(pos.checked_add(8)?, 8)?;
+        u64::from_be_bytes([
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+        ])
+    } else if size32 == 0 {
+        limit.checked_sub(pos)?
+    } else {
+        size32
+    };
+    if declared_size < header_size {
+        return None;
+    }
+    let clamped_end = pos.saturating_add(declared_size).min(limit);
+    let min_end = pos.checked_add(header_size)?;
+    if clamped_end < min_end {
+        return None;
+    }
+    Some(IsoBox {
+        start: pos,
+        header_size,
+        size: clamped_end - pos,
+        kind,
+    })
+}
+
+fn extract_iso_bmff(reader: &mut BoundedFile, ext: &str) -> VideoExtract {
+    let mut out = VideoExtract {
+        container: match ext {
+            "mov" => "MOV".to_string(),
+            _ => "MP4".to_string(),
+        },
+        ..Default::default()
+    };
+    let file_len = reader.len;
+    let mut pos = 0u64;
+    let mut saw_moov = false;
+    let mut iterations = 0usize;
+    while pos.checked_add(8).map(|e| e <= file_len).unwrap_or(false)
+        && iterations < MAX_VIDEO_ITERATIONS
+        && reader.tick()
+    {
+        iterations += 1;
+        let Some(box_info) = read_iso_box(reader, pos, file_len) else {
+            break;
+        };
+        let next = box_info.end();
+        match &box_info.kind {
+            b"moov" => {
+                saw_moov = true;
+                parse_iso_moov(reader, box_info.content_start(), next, 1, &mut out);
+            }
+            b"mdat" => {
+                // Skip media payload entirely via offset arithmetic.
+            }
+            _ => {}
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    if !saw_moov {
+        out.warnings
+            .push("MP4/MOV moov atom not found".to_string());
+    }
+    out.playable_in_browser =
+        iso_bmff_playable(out.video_codec.as_deref(), out.audio_codec.as_deref());
+    out
+}
+
+fn parse_iso_moov(
+    reader: &mut BoundedFile,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut VideoExtract,
+) {
+    if depth > MAX_VIDEO_DEPTH {
+        return;
+    }
+    let mut pos = start;
+    let mut iterations = 0usize;
+    while pos < end && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+        iterations += 1;
+        let Some(box_info) = read_iso_box(reader, pos, end) else {
+            break;
+        };
+        let next = box_info.end();
+        let content_start = box_info.content_start();
+        match &box_info.kind {
+            b"mvhd" => parse_iso_mvhd(reader, content_start, next, out),
+            b"trak" => parse_iso_trak(reader, content_start, next, depth + 1, out),
+            _ => {}
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+}
+
+fn parse_iso_mvhd(reader: &mut BoundedFile, start: u64, end: u64, out: &mut VideoExtract) {
+    let Some(bytes) = reader.read_up_to(start, end, 32) else {
+        return;
+    };
+    if bytes.len() < 4 {
+        return;
+    }
+    let version = bytes[0];
+    let (timescale, duration) = if version == 1 {
+        if bytes.len() < 32 {
+            return;
+        }
+        let timescale = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64;
+        let duration = u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        if duration == u64::MAX {
+            return;
+        }
+        (timescale, duration)
+    } else {
+        if bytes.len() < 20 {
+            return;
+        }
+        let timescale = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as u64;
+        let duration = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
+        if duration == u32::MAX as u64 {
+            return;
+        }
+        (timescale, duration)
+    };
+    if timescale > 0 && duration > 0 {
+        let ms = ((duration as u128) * 1000 / (timescale as u128)).min(u64::MAX as u128) as u64;
+        out.duration_ms = Some(ms);
+    }
+}
+
+#[derive(Default)]
+struct IsoTrackInfo {
+    handler: Option<[u8; 4]>,
+    codec: Option<[u8; 4]>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+fn parse_iso_trak(
+    reader: &mut BoundedFile,
+    start: u64,
+    end: u64,
+    depth: usize,
+    out: &mut VideoExtract,
+) {
+    if depth > MAX_VIDEO_DEPTH {
+        return;
+    }
+    let mut info = IsoTrackInfo::default();
+    walk_iso_trak(reader, start, end, depth, &mut info);
+
+    let handler_video = info.handler.as_ref() == Some(b"vide");
+    let handler_audio = info.handler.as_ref() == Some(b"soun");
+    let mapped = info.codec.as_ref().and_then(map_iso_codec);
+    let codec_is_video = mapped.map(|(_, is_video)| is_video);
+    let is_video = handler_video || (!handler_audio && codec_is_video == Some(true));
+    let is_audio = handler_audio || (!handler_video && codec_is_video == Some(false));
+
+    let codec_name = match info.codec.as_ref() {
+        Some(fourcc) => match mapped {
+            Some((name, _)) => Some(name.to_string()),
+            None => Some(fourcc_to_string(fourcc)),
+        },
+        None => None,
+    };
+
+    if is_video {
+        if out.video_codec.is_none() {
+            out.video_codec = codec_name;
+        }
+        if out.width.is_none() && info.width.is_some() {
+            out.width = info.width;
+            out.height = info.height;
+        }
+    } else if is_audio {
+        if out.audio_codec.is_none() {
+            out.audio_codec = codec_name;
+        }
+    }
+}
+
+fn walk_iso_trak(
+    reader: &mut BoundedFile,
+    start: u64,
+    end: u64,
+    depth: usize,
+    info: &mut IsoTrackInfo,
+) {
+    if depth > MAX_VIDEO_DEPTH {
+        return;
+    }
+    let mut pos = start;
+    let mut iterations = 0usize;
+    while pos < end && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+        iterations += 1;
+        let Some(box_info) = read_iso_box(reader, pos, end) else {
+            break;
+        };
+        let next = box_info.end();
+        let content_start = box_info.content_start();
+        match &box_info.kind {
+            b"tkhd" => parse_iso_tkhd(reader, content_start, next, info),
+            b"hdlr" => parse_iso_hdlr(reader, content_start, next, info),
+            b"stsd" => parse_iso_stsd(reader, content_start, next, info),
+            b"mdia" | b"minf" | b"stbl" => {
+                walk_iso_trak(reader, content_start, next, depth + 1, info)
+            }
+            _ => {}
+        }
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+}
+
+fn parse_iso_tkhd(reader: &mut BoundedFile, start: u64, end: u64, info: &mut IsoTrackInfo) {
+    let Some(bytes) = reader.read_up_to(start, end, 96) else {
+        return;
+    };
+    if bytes.len() < 4 {
+        return;
+    }
+    let version = bytes[0];
+    let dims_offset = if version == 1 { 88 } else { 76 };
+    if bytes.len() < dims_offset + 8 {
+        return;
+    }
+    let width_fixed = u32::from_be_bytes([
+        bytes[dims_offset],
+        bytes[dims_offset + 1],
+        bytes[dims_offset + 2],
+        bytes[dims_offset + 3],
+    ]);
+    let height_fixed = u32::from_be_bytes([
+        bytes[dims_offset + 4],
+        bytes[dims_offset + 5],
+        bytes[dims_offset + 6],
+        bytes[dims_offset + 7],
+    ]);
+    let width = width_fixed / 65536;
+    let height = height_fixed / 65536;
+    if width > 0 && height > 0 {
+        info.width = Some(width);
+        info.height = Some(height);
+    }
+}
+
+fn parse_iso_hdlr(reader: &mut BoundedFile, start: u64, end: u64, info: &mut IsoTrackInfo) {
+    let Some(bytes) = reader.read_up_to(start, end, 12) else {
+        return;
+    };
+    if bytes.len() < 12 {
+        return;
+    }
+    info.handler = Some([bytes[8], bytes[9], bytes[10], bytes[11]]);
+}
+
+fn parse_iso_stsd(reader: &mut BoundedFile, start: u64, end: u64, info: &mut IsoTrackInfo) {
+    let Some(bytes) = reader.read_up_to(start, end, 20) else {
+        return;
+    };
+    if bytes.len() < 16 {
+        return;
+    }
+    let entry_count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if entry_count == 0 {
+        return;
+    }
+    info.codec = Some([bytes[12], bytes[13], bytes[14], bytes[15]]);
+}
+
+fn map_iso_codec(fourcc: &[u8; 4]) -> Option<(&'static str, bool)> {
+    match fourcc {
+        b"avc1" | b"avc3" => Some(("H.264", true)),
+        b"hvc1" | b"hev1" => Some(("H.265 / HEVC", true)),
+        b"vp09" => Some(("VP9", true)),
+        b"vp08" => Some(("VP8", true)),
+        b"av01" => Some(("AV1", true)),
+        b"apcn" | b"apch" | b"apcs" | b"ap4h" => Some(("ProRes", true)),
+        b"mp4a" => Some(("AAC", false)),
+        b"Opus" => Some(("Opus", false)),
+        b"ac-3" | b"ec-3" => Some(("AC-3", false)),
+        b"lpcm" | b"sowt" | b"twos" => Some(("PCM", false)),
+        b"alac" => Some(("ALAC", false)),
+        b".mp3" => Some(("MP3", false)),
+        _ => None,
+    }
+}
+
+fn fourcc_to_string(fourcc: &[u8; 4]) -> String {
+    if fourcc.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(fourcc).trim().to_string()
+    } else {
+        format!(
+            "0x{:02X}{:02X}{:02X}{:02X}",
+            fourcc[0], fourcc[1], fourcc[2], fourcc[3]
+        )
+    }
+}
+
+fn iso_bmff_playable(video: Option<&str>, audio: Option<&str>) -> bool {
+    let video_ok = match video {
+        None => true,
+        Some("H.264" | "VP9" | "AV1" | "VP8") => true,
+        _ => false,
+    };
+    let audio_ok = match audio {
+        None => true,
+        Some("AAC" | "Opus" | "MP3" | "Vorbis" | "PCM") => true,
+        _ => false,
+    };
+    video_ok && audio_ok
+}
+
+// --- EBML / Matroska ---
+
+const EBML_ID_SEGMENT: u64 = 0x1853_8067;
+const EBML_ID_INFO: u64 = 0x1549_A966;
+const EBML_ID_TRACKS: u64 = 0x1654_AE6B;
+const EBML_ID_CLUSTER: u64 = 0x1F43_B675;
+const EBML_ID_TIMECODE_SCALE: u64 = 0x2AD7_B1;
+const EBML_ID_DURATION: u64 = 0x4489;
+const EBML_ID_TITLE: u64 = 0x7BA9;
+const EBML_ID_TRACK_ENTRY: u64 = 0xAE;
+const EBML_ID_TRACK_TYPE: u64 = 0x83;
+const EBML_ID_CODEC_ID: u64 = 0x86;
+const EBML_ID_VIDEO: u64 = 0xE0;
+const EBML_ID_PIXEL_WIDTH: u64 = 0xB0;
+const EBML_ID_PIXEL_HEIGHT: u64 = 0xBA;
+
+fn ebml_read_vint(
+    reader: &mut BoundedFile,
+    pos: &mut u64,
+    limit: u64,
+    keep_marker: bool,
+) -> Option<u64> {
+    if *pos >= limit {
+        return None;
+    }
+    let first = reader.read_at(*pos, 1)?[0];
+    if first == 0 {
+        return None;
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 {
+        return None;
+    }
+    let end = pos.checked_add(len as u64)?;
+    if end > limit {
+        return None;
+    }
+    let mut value: u64 = if keep_marker {
+        first as u64
+    } else {
+        (first as u64) & ((0xFFu64) >> len)
+    };
+    if len > 1 {
+        let rest = reader.read_at(*pos + 1, len - 1)?;
+        for b in rest {
+            value = (value << 8) | b as u64;
+        }
+    }
+    *pos = end;
+    if !keep_marker {
+        let all_ones = if len >= 8 {
+            u64::MAX >> 8
+        } else {
+            (1u64 << (7 * len)) - 1
+        };
+        if value == all_ones {
+            return Some(u64::MAX);
+        }
+    }
+    Some(value)
+}
+
+fn ebml_read_uint(reader: &mut BoundedFile, start: u64, end: u64, max_len: usize) -> Option<u64> {
+    let len = end.saturating_sub(start) as usize;
+    if len == 0 || len > max_len || len > 8 {
+        return None;
+    }
+    let bytes = reader.read_at(start, len)?;
+    let mut value = 0u64;
+    for b in bytes {
+        value = (value << 8) | b as u64;
+    }
+    Some(value)
+}
+
+fn ebml_read_string(reader: &mut BoundedFile, start: u64, end: u64, max_len: usize) -> Option<String> {
+    let len = end.saturating_sub(start) as usize;
+    if len == 0 {
+        return None;
+    }
+    let bytes = reader.read_at(start, len.min(max_len))?;
+    let s = String::from_utf8_lossy(&bytes)
+        .trim_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn extract_ebml(reader: &mut BoundedFile, ext: &str) -> VideoExtract {
+    let mut out = VideoExtract {
+        container: if ext == "webm" {
+            "WebM".to_string()
+        } else {
+            "Matroska".to_string()
+        },
+        ..Default::default()
+    };
+    let file_len = reader.len;
+    let mut pos = 0u64;
+    let mut segment_payload_start: Option<u64> = None;
+    let mut segment_end = file_len;
+    let mut found_segment = false;
+    let mut header_iterations = 0usize;
+    while pos < file_len && header_iterations < 64 && reader.tick() {
+        header_iterations += 1;
+        let Some(id) = ebml_read_vint(reader, &mut pos, file_len, true) else {
+            break;
+        };
+        let Some(size) = ebml_read_vint(reader, &mut pos, file_len, false) else {
+            break;
+        };
+        if id == EBML_ID_SEGMENT {
+            found_segment = true;
+            segment_payload_start = Some(pos);
+            segment_end = if size == u64::MAX {
+                file_len
+            } else {
+                pos.saturating_add(size).min(file_len)
+            };
+            break;
+        }
+        if size == u64::MAX {
+            break;
+        }
+        let Some(next) = pos.checked_add(size) else {
+            break;
+        };
+        if next > file_len || next <= pos {
+            break;
+        }
+        pos = next;
+    }
+
+    if !found_segment {
+        out.warnings
+            .push("EBML Segment element not found".to_string());
+        out.playable_in_browser = ebml_playable(
+            ext == "webm",
+            out.video_codec.as_deref(),
+            out.audio_codec.as_deref(),
+        );
+        return out;
+    }
+
+    if let Some(seg_start) = segment_payload_start {
+        let scan_limit = seg_start
+            .saturating_add(MAX_EBML_SCAN_BYTES)
+            .min(segment_end)
+            .min(file_len);
+        let mut p = seg_start;
+        let mut iterations = 0usize;
+        while p < scan_limit && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+            iterations += 1;
+            let elem_start = p;
+            let Some(id) = ebml_read_vint(reader, &mut p, scan_limit, true) else {
+                break;
+            };
+            let Some(size) = ebml_read_vint(reader, &mut p, scan_limit, false) else {
+                break;
+            };
+            let data_start = p;
+            if id == EBML_ID_CLUSTER {
+                if size == u64::MAX {
+                    break;
+                }
+                let Some(next) = data_start.checked_add(size) else {
+                    break;
+                };
+                if next <= elem_start || next > file_len {
+                    break;
+                }
+                p = next;
+                continue;
+            }
+            let elem_end = if size == u64::MAX {
+                scan_limit
+            } else {
+                match data_start.checked_add(size) {
+                    Some(e) if e <= file_len => e.min(scan_limit),
+                    _ => break,
+                }
+            };
+            match id {
+                EBML_ID_INFO => parse_ebml_info(reader, data_start, elem_end, &mut out),
+                EBML_ID_TRACKS => parse_ebml_tracks(reader, data_start, elem_end, &mut out),
+                _ => {}
+            }
+            if elem_end <= elem_start {
+                break;
+            }
+            p = elem_end;
+        }
+    }
+
+    out.playable_in_browser = ebml_playable(
+        ext == "webm",
+        out.video_codec.as_deref(),
+        out.audio_codec.as_deref(),
+    );
+    out
+}
+
+fn parse_ebml_info(reader: &mut BoundedFile, start: u64, end: u64, out: &mut VideoExtract) {
+    let mut p = start;
+    let mut iterations = 0usize;
+    let mut timecode_scale: u64 = 1_000_000;
+    let mut raw_duration: Option<f64> = None;
+    while p < end && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+        iterations += 1;
+        let elem_start = p;
+        let Some(id) = ebml_read_vint(reader, &mut p, end, true) else {
+            break;
+        };
+        let Some(size) = ebml_read_vint(reader, &mut p, end, false) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let data_start = p;
+        let Some(elem_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if elem_end > end {
+            break;
+        }
+        match id {
+            EBML_ID_TIMECODE_SCALE => {
+                if let Some(value) = ebml_read_uint(reader, data_start, elem_end, 8) {
+                    if value > 0 {
+                        timecode_scale = value;
+                    }
+                }
+            }
+            EBML_ID_DURATION => {
+                let len = elem_end.saturating_sub(data_start) as usize;
+                if len == 4 {
+                    if let Some(bytes) = reader.read_at(data_start, 4) {
+                        let value = f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        if value.is_finite() && value >= 0.0 {
+                            raw_duration = Some(value as f64);
+                        }
+                    }
+                } else if len == 8 {
+                    if let Some(bytes) = reader.read_at(data_start, 8) {
+                        let value = f64::from_be_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                            bytes[7],
+                        ]);
+                        if value.is_finite() && value >= 0.0 {
+                            raw_duration = Some(value);
+                        }
+                    }
+                }
+            }
+            EBML_ID_TITLE => {
+                if out.title.is_none() {
+                    out.title = ebml_read_string(reader, data_start, elem_end, 512);
+                }
+            }
+            _ => {}
+        }
+        if elem_end <= elem_start {
+            break;
+        }
+        p = elem_end;
+    }
+    if let Some(duration) = raw_duration {
+        let ms = duration * (timecode_scale as f64) / 1_000_000.0;
+        if ms.is_finite() && ms >= 0.0 && ms <= u64::MAX as f64 {
+            out.duration_ms = Some(ms.round() as u64);
+        }
+    }
+}
+
+fn parse_ebml_tracks(reader: &mut BoundedFile, start: u64, end: u64, out: &mut VideoExtract) {
+    let mut p = start;
+    let mut iterations = 0usize;
+    while p < end && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+        iterations += 1;
+        let elem_start = p;
+        let Some(id) = ebml_read_vint(reader, &mut p, end, true) else {
+            break;
+        };
+        let Some(size) = ebml_read_vint(reader, &mut p, end, false) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let data_start = p;
+        let Some(elem_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if elem_end > end {
+            break;
+        }
+        if id == EBML_ID_TRACK_ENTRY {
+            parse_ebml_track_entry(reader, data_start, elem_end, out);
+        }
+        if elem_end <= elem_start {
+            break;
+        }
+        p = elem_end;
+    }
+}
+
+fn parse_ebml_track_entry(
+    reader: &mut BoundedFile,
+    start: u64,
+    end: u64,
+    out: &mut VideoExtract,
+) {
+    let mut p = start;
+    let mut iterations = 0usize;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<String> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    while p < end && iterations < MAX_VIDEO_ITERATIONS && reader.tick() {
+        iterations += 1;
+        let elem_start = p;
+        let Some(id) = ebml_read_vint(reader, &mut p, end, true) else {
+            break;
+        };
+        let Some(size) = ebml_read_vint(reader, &mut p, end, false) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let data_start = p;
+        let Some(elem_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if elem_end > end {
+            break;
+        }
+        match id {
+            EBML_ID_TRACK_TYPE => {
+                track_type = ebml_read_uint(reader, data_start, elem_end, 8);
+            }
+            EBML_ID_CODEC_ID => {
+                codec_id = ebml_read_string(reader, data_start, elem_end, 128);
+            }
+            EBML_ID_VIDEO => {
+                parse_ebml_video(reader, data_start, elem_end, &mut width, &mut height);
+            }
+            _ => {}
+        }
+        if elem_end <= elem_start {
+            break;
+        }
+        p = elem_end;
+    }
+
+    let is_video = track_type == Some(1)
+        || codec_id
+            .as_deref()
+            .map(|c| c.starts_with("V_"))
+            .unwrap_or(false);
+    let is_audio = track_type == Some(2)
+        || codec_id
+            .as_deref()
+            .map(|c| c.starts_with("A_"))
+            .unwrap_or(false);
+    if is_video {
+        if out.video_codec.is_none() {
+            if let Some(ref codec) = codec_id {
+                out.video_codec = Some(map_ebml_codec(codec, true));
+            }
+        }
+        if out.width.is_none() && width.is_some() {
+            out.width = width;
+            out.height = height;
+        }
+    } else if is_audio {
+        if out.audio_codec.is_none() {
+            if let Some(ref codec) = codec_id {
+                out.audio_codec = Some(map_ebml_codec(codec, false));
+            }
+        }
+    }
+}
+
+fn parse_ebml_video(
+    reader: &mut BoundedFile,
+    start: u64,
+    end: u64,
+    width: &mut Option<u32>,
+    height: &mut Option<u32>,
+) {
+    let mut p = start;
+    let mut iterations = 0usize;
+    while p < end && iterations < 64 && reader.tick() {
+        iterations += 1;
+        let elem_start = p;
+        let Some(id) = ebml_read_vint(reader, &mut p, end, true) else {
+            break;
+        };
+        let Some(size) = ebml_read_vint(reader, &mut p, end, false) else {
+            break;
+        };
+        if size == u64::MAX {
+            break;
+        }
+        let data_start = p;
+        let Some(elem_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if elem_end > end {
+            break;
+        }
+        match id {
+            EBML_ID_PIXEL_WIDTH => {
+                if let Some(v) = ebml_read_uint(reader, data_start, elem_end, 4) {
+                    if v > 0 && v <= u32::MAX as u64 {
+                        *width = Some(v as u32);
+                    }
+                }
+            }
+            EBML_ID_PIXEL_HEIGHT => {
+                if let Some(v) = ebml_read_uint(reader, data_start, elem_end, 4) {
+                    if v > 0 && v <= u32::MAX as u64 {
+                        *height = Some(v as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if elem_end <= elem_start {
+            break;
+        }
+        p = elem_end;
+    }
+}
+
+fn map_ebml_codec(codec_id: &str, is_video: bool) -> String {
+    match codec_id {
+        "V_VP8" => "VP8".to_string(),
+        "V_VP9" => "VP9".to_string(),
+        "V_AV1" => "AV1".to_string(),
+        "V_MPEG4/ISO/AVC" => "H.264".to_string(),
+        "V_MPEGH/ISO/HEVC" => "H.265 / HEVC".to_string(),
+        "V_THEORA" => "Theora".to_string(),
+        "V_MJPEG" => "MJPEG".to_string(),
+        "V_PRORES" => "ProRes".to_string(),
+        "A_OPUS" => "Opus".to_string(),
+        "A_VORBIS" => "Vorbis".to_string(),
+        "A_FLAC" => "FLAC".to_string(),
+        "A_MPEG/L3" => "MP3".to_string(),
+        "A_AC3" => "AC-3".to_string(),
+        c if c.starts_with("A_AAC") => "AAC".to_string(),
+        c if c.starts_with("A_PCM") => "PCM".to_string(),
+        c if c.starts_with("A_ALAC") => "ALAC".to_string(),
+        c if is_video && c.contains("HEVC") => "H.265 / HEVC".to_string(),
+        c if is_video && c.contains("AVC") => "H.264".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn ebml_playable(is_webm: bool, video: Option<&str>, audio: Option<&str>) -> bool {
+    if !is_webm {
+        return false;
+    }
+    let video_ok = match video {
+        None => true,
+        Some("VP8" | "VP9" | "AV1") => true,
+        _ => false,
+    };
+    let audio_ok = match audio {
+        None => true,
+        Some("Opus" | "Vorbis") => true,
+        _ => false,
+    };
+    video_ok && audio_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    fn temp_file(name: &str, bytes: &[u8]) -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    fn build_simple_pdf(objects: &[String], trailer_extra: &str) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        for (i, obj) in objects.iter().enumerate() {
+            pdf.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, obj).as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info {} 0 R {} >>\n%%EOF\n",
+                objects.len() + 1,
+                objects.len(),
+                trailer_extra
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn real_motif_pdf_extracts_readable_text_and_outline() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/engineering/Motif-Implementation.pdf");
+        assert!(path.exists(), "fixture missing: {}", path.display());
+        let started = Instant::now();
+        let found = extract_pdf(&path).expect("real PDF should parse");
+        let elapsed = started.elapsed();
+        assert!(found.page_count > 5, "pages: {}", found.page_count);
+        assert!(!found.encrypted);
+        assert!(found.title.as_deref().unwrap_or("").contains("Motif"));
+        assert!(
+            found.outline.len() > 10,
+            "expected a populated bookmark outline, got {}",
+            found.outline.len()
+        );
+        assert!(found.outline.iter().any(|item| item.page.is_some()));
+        let pages_with_motif = found
+            .pages
+            .iter()
+            .filter(|p| p.text.contains("Motif"))
+            .count();
+        assert!(
+            pages_with_motif >= 2,
+            "expected Motif across multiple pages, got {pages_with_motif}, pages extracted: {}",
+            found.pages.len()
+        );
+        assert!(found.pages.len() > 5);
+        let total_chars: usize = found.pages.iter().map(|p| p.text.len()).sum();
+        assert!(total_chars > 50_000, "too little text: {total_chars}");
+        assert!(
+            elapsed.as_secs() < 30,
+            "real PDF extraction took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn deep_pdf_extracts_metadata_outline_and_flate_text() {
+        let content = b"BT /F1 12 Tf 72 720 Td (Deep PDF body text) Tj ET";
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(content).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut stream_body = format!(
+            "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        stream_body.extend_from_slice(&compressed);
+        stream_body.extend_from_slice(b"\nendstream");
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+            stream_body,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+            b"<< /Title <FEFF004D006F007400690066002000500044004600> /Author (Jane Doe) /Subject (Fixture subject) >>".to_vec(),
+            b"<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".to_vec(),
+            b"<< /Title (Chapter One) /Parent 7 0 R /Dest [3 0 R /XYZ 0 792 0] >>".to_vec(),
+        ];
+        let mut pdf = Vec::new();
+        let mut offsets = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(obj);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{:010} 00000 n \n", off).as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{}\n%%EOF\n",
+                objects.len() + 1,
+                xref_pos
+            )
+            .as_bytes(),
+        );
+
+        let (_dir, path) = temp_file("deep.pdf", &pdf);
+        let found = extract_pdf(&path).expect("deep PDF should parse");
+        assert_eq!(found.page_count, 1);
+        assert!(!found.encrypted);
+        assert_eq!(found.title.as_deref(), Some("Motif PDF"));
+        assert_eq!(found.author.as_deref(), Some("Jane Doe"));
+        assert_eq!(found.subject.as_deref(), Some("Fixture subject"));
+        assert_eq!(found.pages.len(), 1);
+        assert!(found.pages[0].text.contains("Deep PDF body text"));
+        assert_eq!(found.outline.len(), 1);
+        assert_eq!(found.outline[0].title, "Chapter One");
+        assert_eq!(found.outline[0].page, Some(1));
+        assert_eq!(found.outline[0].level, 1);
+    }
+
+    #[test]
+    fn deep_pdf_encrypted_returns_summary_without_text() {
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_string(),
+            "<< /Length 5 >>\nstream\nhello\nendstream".to_string(),
+            "<< /Title (Locked) /Author (Author) >>".to_string(),
+            "<< /Filter /Standard /V 1 /R 2 /O (xx) /U (yy) /P -4 >>".to_string(),
+        ];
+        let pdf = build_simple_pdf(&objects, "/Encrypt 6 0 R");
+        let (_dir, path) = temp_file("locked.pdf", &pdf);
+        let found = extract_pdf(&path).expect("encrypted PDF should summarize");
+        assert!(found.encrypted);
+        assert_eq!(found.page_count, 1);
+        assert!(found.pages.is_empty());
+        assert!(!found.warnings.is_empty());
+    }
+
+    #[test]
+    fn deep_pdf_handles_malformed_and_nested_inputs_without_panicking() {
+        let nested = "[".repeat(20_000) + &"]".repeat(20_000);
+        let objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\nBT {} Tj ET\nendstream", nested.len(), nested),
+            "<< /Title (Nested) >>".to_string(),
+        ];
+        let pdf = build_simple_pdf(&objects, "");
+        let (_dir, path) = temp_file("nested.pdf", &pdf);
+        let found = extract_pdf(&path).expect("malformed nested PDF must not panic");
+        assert_eq!(found.title.as_deref(), Some("Nested"));
+
+        let (_dir2, garbage_path) = temp_file("garbage.pdf", b"%PDF-1.7\nnot really a pdf");
+        let found = extract_pdf(&garbage_path).expect("header-only fallback");
+        assert_eq!(found.page_count, 0);
+        assert!(!found.warnings.is_empty());
+    }
+
+    fn push_box(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        let size = (payload.len() + 8) as u32;
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+    }
+
+    fn full_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0u8; 4];
+        payload.extend_from_slice(body);
+        let mut out = Vec::new();
+        push_box(&mut out, kind, &payload);
+        out
+    }
+
+    fn build_mp4() -> Vec<u8> {
+        let mut ftyp = Vec::new();
+        push_box(&mut ftyp, b"ftyp", b"isom\0\0\x02\0isommp41");
+
+        let mut mvhd_body = Vec::new();
+        mvhd_body.extend_from_slice(&[0u8; 8]);
+        mvhd_body.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&5000u32.to_be_bytes());
+        mvhd_body.extend_from_slice(&[0u8; 80]);
+        let mvhd = full_box(b"mvhd", &mvhd_body);
+
+        let mut tkhd_body = vec![0u8; 72];
+        tkhd_body.extend_from_slice(&(1280u32 << 16).to_be_bytes());
+        tkhd_body.extend_from_slice(&(720u32 << 16).to_be_bytes());
+        let tkhd = full_box(b"tkhd", &tkhd_body);
+
+        let mut hdlr_body = vec![0u8; 4];
+        hdlr_body.extend_from_slice(b"vide");
+        hdlr_body.extend_from_slice(&[0u8; 12]);
+        hdlr_body.extend_from_slice(b"VideoHandler\0");
+        let hdlr = full_box(b"hdlr", &hdlr_body);
+
+        let mut stsd_payload = Vec::new();
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&16u32.to_be_bytes());
+        stsd_payload.extend_from_slice(b"avc1");
+        stsd_payload.extend_from_slice(&[0u8; 4]);
+        let stsd = full_box(b"stsd", &stsd_payload);
+
+        let mut stbl = Vec::new();
+        stbl.extend_from_slice(&stsd);
+        let mut minf = Vec::new();
+        push_box(&mut minf, b"stbl", &stbl);
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&hdlr);
+        push_box(&mut mdia, b"minf", &minf);
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&tkhd);
+        push_box(&mut trak, b"mdia", &mdia);
+
+        let mut audio_hdlr_body = vec![0u8; 4];
+        audio_hdlr_body.extend_from_slice(b"soun");
+        audio_hdlr_body.extend_from_slice(&[0u8; 12]);
+        audio_hdlr_body.extend_from_slice(b"SoundHandler\0");
+        let audio_hdlr = full_box(b"hdlr", &audio_hdlr_body);
+        let mut audio_stsd_payload = Vec::new();
+        audio_stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        audio_stsd_payload.extend_from_slice(&16u32.to_be_bytes());
+        audio_stsd_payload.extend_from_slice(b"mp4a");
+        audio_stsd_payload.extend_from_slice(&[0u8; 4]);
+        let audio_stsd = full_box(b"stsd", &audio_stsd_payload);
+        let mut audio_stbl = Vec::new();
+        audio_stbl.extend_from_slice(&audio_stsd);
+        let mut audio_minf = Vec::new();
+        push_box(&mut audio_minf, b"stbl", &audio_stbl);
+        let mut audio_mdia = Vec::new();
+        audio_mdia.extend_from_slice(&audio_hdlr);
+        push_box(&mut audio_mdia, b"minf", &audio_minf);
+        let mut audio_trak = Vec::new();
+        push_box(&mut audio_trak, b"mdia", &audio_mdia);
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&mvhd);
+        push_box(&mut moov, b"trak", &trak);
+        push_box(&mut moov, b"trak", &audio_trak);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ftyp);
+        push_box(&mut out, b"moov", &moov);
+        // Large mdat payload should be skipped without reading into memory.
+        let mdat_size = 8u32 + 200_000;
+        out.extend_from_slice(&mdat_size.to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend(std::iter::repeat_n(0u8, 200_000));
+        out
+    }
+
+    #[test]
+    fn iso_bmff_video_extracts_metadata_and_skips_mdat() {
+        let (_dir, path) = temp_file("clip.mp4", &build_mp4());
+        let found = extract_video(&path, "mp4").expect("mp4 should parse");
+        assert_eq!(found.container, "MP4");
+        assert_eq!(found.duration_ms, Some(5000));
+        assert_eq!(found.width, Some(1280));
+        assert_eq!(found.height, Some(720));
+        assert_eq!(found.video_codec.as_deref(), Some("H.264"));
+        assert_eq!(found.audio_codec.as_deref(), Some("AAC"));
+        assert!(found.playable_in_browser);
+        assert!(found.warnings.is_empty());
+    }
+
+    fn ebml_id(id: u64) -> Vec<u8> {
+        if id <= 0xFF {
+            vec![id as u8]
+        } else if id <= 0xFFFF {
+            vec![(id >> 8) as u8, id as u8]
+        } else if id <= 0xFF_FFFF {
+            vec![(id >> 16) as u8, (id >> 8) as u8, id as u8]
+        } else {
+            vec![
+                (id >> 24) as u8,
+                (id >> 16) as u8,
+                (id >> 8) as u8,
+                id as u8,
+            ]
+        }
+    }
+
+    fn ebml_element(id: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = ebml_id(id);
+        let len = payload.len();
+        if len < 0x7F {
+            out.push(0x80 | len as u8);
+        } else if len < 0x3FFF {
+            out.push(0x40 | (len >> 8) as u8);
+            out.push(len as u8);
+        } else {
+            out.push(0x20 | (len >> 16) as u8);
+            out.push((len >> 8) as u8);
+            out.push(len as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_uint(id: u64, value: u64) -> Vec<u8> {
+        let bytes = value.to_be_bytes();
+        let start = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+        ebml_element(id, &bytes[start..])
+    }
+
+    fn build_webm() -> Vec<u8> {
+        let mut ebml_header = Vec::new();
+        ebml_header.extend_from_slice(&ebml_uint(0x4286, 1));
+        ebml_header.extend_from_slice(&ebml_uint(0x42F7, 1));
+        ebml_header.extend_from_slice(&ebml_element(0x4282, b"webm"));
+
+        let mut info = Vec::new();
+        info.extend_from_slice(&ebml_uint(0x2AD7B1, 1_000_000));
+        info.extend_from_slice(&ebml_element(0x4489, &2500.0f64.to_be_bytes()));
+        info.extend_from_slice(&ebml_element(0x7BA9, b"WebM Fixture"));
+
+        let mut video = Vec::new();
+        video.extend_from_slice(&ebml_uint(0xB0, 1920));
+        video.extend_from_slice(&ebml_uint(0xBA, 1080));
+        let mut track = Vec::new();
+        track.extend_from_slice(&ebml_uint(0x83, 1));
+        track.extend_from_slice(&ebml_element(0x86, b"V_VP9"));
+        track.extend_from_slice(&ebml_element(0xE0, &video));
+        let mut audio_track = Vec::new();
+        audio_track.extend_from_slice(&ebml_uint(0x83, 2));
+        audio_track.extend_from_slice(&ebml_element(0x86, b"A_OPUS"));
+        let mut tracks = Vec::new();
+        tracks.extend_from_slice(&ebml_element(0xAE, &track));
+        tracks.extend_from_slice(&ebml_element(0xAE, &audio_track));
+
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&ebml_element(0x1549A966, &info));
+        segment.extend_from_slice(&ebml_element(0x1654AE6B, &tracks));
+        let cluster = ebml_element(0x1F43B675, &[0u8; 64]);
+        segment.extend_from_slice(&cluster);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ebml_element(0x1A45DFA3, &ebml_header));
+        out.extend_from_slice(&ebml_element(0x18538067, &segment));
+        out
+    }
+
+    #[test]
+    fn ebml_webm_extracts_metadata() {
+        let (_dir, path) = temp_file("clip.webm", &build_webm());
+        let found = extract_video(&path, "webm").expect("webm should parse");
+        assert_eq!(found.container, "WebM");
+        assert_eq!(found.duration_ms, Some(2500));
+        assert_eq!(found.width, Some(1920));
+        assert_eq!(found.height, Some(1080));
+        assert_eq!(found.video_codec.as_deref(), Some("VP9"));
+        assert_eq!(found.audio_codec.as_deref(), Some("Opus"));
+        assert_eq!(found.title.as_deref(), Some("WebM Fixture"));
+        assert!(found.playable_in_browser);
+        assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn mkv_and_prores_are_not_marked_browser_playable() {
+        let (_dir, path) = temp_file("clip.mkv", &build_webm());
+        let mkv = extract_video(&path, "mkv").unwrap();
+        assert!(!mkv.playable_in_browser);
+
+        let mut mov = build_mp4();
+        // Replace avc1 with apcn (ProRes) in the synthetic fixture.
+        let pos = mov.windows(4).position(|w| w == b"avc1").unwrap();
+        mov[pos..pos + 4].copy_from_slice(b"apcn");
+        let (_dir2, mov_path) = temp_file("prores.mov", &mov);
+        let prores = extract_video(&mov_path, "mov").unwrap();
+        assert_eq!(prores.container, "MOV");
+        assert_eq!(prores.video_codec.as_deref(), Some("ProRes"));
+        assert!(!prores.playable_in_browser);
+    }
+
+    #[test]
+    fn video_corrupt_and_truncated_inputs_are_safe() {
+        let (_dir, empty_path) = temp_file("empty.mp4", b"");
+        let found = extract_video(&empty_path, "mp4").unwrap();
+        assert_eq!(found.container, "MP4");
+        assert!(!found.warnings.is_empty());
+
+        let (_dir2, garbage_path) = temp_file("garbage.webm", b"not ebml at all");
+        let found = extract_video(&garbage_path, "webm").unwrap();
+        assert_eq!(found.container, "WebM");
+        assert!(!found.warnings.is_empty());
+
+        let (_dir3, avi_path) = temp_file("clip.avi", b"RIFF");
+        let avi = extract_video(&avi_path, "avi").unwrap();
+        assert_eq!(avi.container, "AVI");
+        assert!(!avi.playable_in_browser);
+    }
 }

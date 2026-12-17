@@ -12,14 +12,19 @@ import {
 import {
   useWorkspace,
   isAudio,
+  isPdf,
+  isVideo,
   available,
   size,
   describe,
   preview,
   audioUrl,
+  videoUrl,
+  fileUrl,
   type Edge,
 } from "./store";
 import { Preview } from "./Library";
+import { VideoPlayer } from "./VideoPlayer";
 import { startTime } from "./Audio";
 import { Grow } from "./fridae/MorphPane";
 import { MotifMetaballLoader } from "./fridae/MotifBrand";
@@ -92,7 +97,13 @@ export function Inspector() {
         await navigator.clipboard.writeText(path);
         notify("Desktop required to reveal · Copied path");
       } else {
-        const src = isAudio(item) ? audioUrl(item) : preview(item);
+        const src = isAudio(item)
+          ? audioUrl(item)
+          : isVideo(item)
+            ? preview(item) || videoUrl(item)
+            : isPdf(item)
+              ? preview(item) || fileUrl(item)
+              : preview(item);
         if (src && /^https?:/.test(new URL(src, location.href).protocol))
           window.open(src, "_blank", "noopener");
         else notify("Open this file in Motif desktop");
@@ -143,7 +154,13 @@ export function Inspector() {
     <aside className="panel fr-arrive">
       {header}
       <div className="details">
-        <Preview item={item} />
+        {isVideo(item) && online ? (
+          <div className="inspector-video">
+            <VideoPlayer item={item} compact />
+          </div>
+        ) : (
+          <Preview item={item} />
+        )}
         <div className="between">
           <h2>{item.display_name}</h2>
           <button

@@ -538,6 +538,40 @@ fn select_active_audio(samples: &[f32], sr: u32, budget_samples: usize) -> Vec<f
     out
 }
 
+/// Picks the single highest-energy contiguous `budget_samples` slice from a long
+/// recording so rhythm/BPM autocorrelation never crosses artificial splice boundaries.
+fn select_contiguous_rhythm_window<'a>(samples: &'a [f32], sr: u32, budget_samples: usize) -> &'a [f32] {
+    if samples.len() <= budget_samples || budget_samples == 0 {
+        return samples;
+    }
+    let block = (sr as usize).max(1); // 1 s stride
+    let n_blocks = (samples.len() + block - 1) / block;
+    let win_blocks = (budget_samples / block).max(1).min(n_blocks);
+    let mut energies = vec![0.0f64; n_blocks];
+    for (bi, slot) in energies.iter_mut().enumerate() {
+        let s = bi * block;
+        let e = (s + block).min(samples.len());
+        let mut acc = 0.0f64;
+        for &v in &samples[s..e] {
+            acc += (v as f64) * (v as f64);
+        }
+        *slot = acc / (e - s).max(1) as f64;
+    }
+    let mut best_start = 0usize;
+    let mut cur: f64 = energies[..win_blocks].iter().sum();
+    let mut best = cur;
+    for bi in win_blocks..n_blocks {
+        cur += energies[bi] - energies[bi - win_blocks];
+        if cur > best {
+            best = cur;
+            best_start = bi + 1 - win_blocks;
+        }
+    }
+    let start = (best_start * block).min(samples.len().saturating_sub(budget_samples));
+    let end = (start + budget_samples).min(samples.len());
+    &samples[start..end]
+}
+
 /// Analyzes mono PCM audio into a rich physical/fmusical profile.
 ///
 /// `stereo_width` is an optional pre-measured width in `[0, 1]`; `duration_ms`
@@ -596,8 +630,14 @@ pub fn analyze_audio(
     }
 
     // Long recordings: scan the full track in coarse blocks and assemble up to
-    // 30 s of active, distributed audio instead of only inspecting the intro.
+    // 30 s of active, distributed audio for spectral/timbre stats, while keeping
+    // the single loudest contiguous 30 s region intact for phase-accurate BPM!
     let max_focus = ((sr as f64 * MAX_ANALYSIS_SECONDS) as usize).max(1);
+    let rhythm_slice_owned: Option<Vec<f32>> = if x.len() > max_focus {
+        Some(select_contiguous_rhythm_window(&x, sr, max_focus).to_vec())
+    } else {
+        None
+    };
     let (focus, peak): (Vec<f32>, f32) = if x.len() > max_focus {
         let selected = select_active_audio(&x, sr, max_focus);
         let f = if selected.is_empty() {
@@ -1021,8 +1061,9 @@ pub fn analyze_audio(
         (mid_ratio * (0.15 + 0.35 * (1.0 - tonalness))).clamp(0.0, 0.5);
 
     // --- Rhythm: time-domain multi-band onset envelope + autocorrelation ---
+    let rhythm_input: &[f32] = rhythm_slice_owned.as_deref().unwrap_or(&focus);
     let (rhythm_strength, bpm, bpm_confidence, half_time_bpm, double_time_bpm) =
-        estimate_rhythm(&focus, sr, dur_ms, &table);
+        estimate_rhythm(rhythm_input, sr, dur_ms, &table);
 
     // --- Key: 12-bin chroma + Krumhansl-Schmuckler profiles ---
     let (musical_key, root_note, mode, key_confidence) = estimate_key(

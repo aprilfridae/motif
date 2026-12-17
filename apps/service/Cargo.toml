@@ -1,6 +1,6 @@
 [package]
 name = "motif-service"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 
 [lib]
@@ -16,6 +16,7 @@ axum = "0.8"
 broker = { path = "../../crates/broker" }
 futures-util = "0.3"
 hex = "0.4"
+neural = { path = "../../crates/neural" }
 query = { path = "../../crates/query" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"] }
 serde = { version = "1", features = ["derive"] }

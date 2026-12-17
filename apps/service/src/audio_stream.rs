@@ -5,7 +5,7 @@
 
 use axum::body::Bytes;
 use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures_util::stream::unfold;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -33,6 +33,43 @@ pub fn audio_mime_for_path(path: &Path) -> &'static str {
         Some("caf") => "audio/x-caf",
         Some("mid") | Some("midi") => "audio/midi",
         _ => "application/octet-stream",
+    }
+}
+
+/// Map a video file path to a content type by extension (case-insensitive).
+/// Returns `None` for extensions Motif does not stream as video.
+pub fn video_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp4") | Some("m4v") => Some("video/mp4"),
+        Some("mov") => Some("video/quicktime"),
+        Some("webm") => Some("video/webm"),
+        Some("mkv") => Some("video/x-matroska"),
+        Some("ogv") => Some("video/ogg"),
+        Some("avi") => Some("video/x-msvideo"),
+        _ => None,
+    }
+}
+
+/// Map an inline file-preview path (images and PDF documents) to a content
+/// type by extension (case-insensitive). Returns `None` if unsupported.
+pub fn preview_file_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("bmp") => Some("image/bmp"),
+        Some("pdf") => Some("application/pdf"),
+        _ => None,
     }
 }
 
@@ -126,6 +163,7 @@ pub fn stream_audio_bytes(
                 )
                 .header(header::CONTENT_LENGTH, slice.len().to_string())
                 .header(header::CACHE_CONTROL, "no-store")
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .body(axum::body::Body::from(slice.to_vec()))
                 .unwrap()
         }
@@ -133,6 +171,7 @@ pub fn stream_audio_bytes(
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(axum::body::Body::empty())
             .unwrap(),
         None => Response::builder()
@@ -140,6 +179,7 @@ pub fn stream_audio_bytes(
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, total.to_string())
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .body(axum::body::Body::from(data.to_vec()))
             .unwrap(),
     }
@@ -227,29 +267,62 @@ fn file_chunk_stream(
     })
 }
 
-/// Asynchronously stream a file on disk with HTTP range support, without
-/// reading the whole file into memory or silently truncating large files.
+/// Asynchronously stream an audio file on disk with HTTP range support.
 ///
-/// * `Range` present and satisfiable  -> `206 Partial Content` with
-///   `Content-Range`, `Accept-Ranges: bytes`, `Content-Length` and
-///   `Cache-Control: no-store`.
-/// * `Range` absent                   -> `200 OK` streaming the full file.
-/// * `Range` present but invalid      -> `416 Range Not Satisfiable`.
+/// Thin compatibility wrapper around [`stream_media_file`].
 pub async fn stream_audio_file(
     path: &Path,
     mime: &'static str,
     range_header: Option<&str>,
 ) -> Response {
+    stream_media_file(path, mime, range_header, false).await
+}
+
+/// Asynchronously stream a file on disk with HTTP range support, without
+/// reading the whole file into memory or silently truncating large files.
+///
+/// * `Range` present and satisfiable  -> `206 Partial Content` with
+///   `Content-Range`, `Accept-Ranges: bytes`, `Content-Length`,
+///   `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+/// * `Range` absent                   -> `200 OK` streaming the full file.
+/// * `Range` present but invalid      -> `416 Range Not Satisfiable`.
+///
+/// When `inline_disposition` is true, `Content-Disposition: inline` is added
+/// (used for PDF.js inline document rendering).
+pub async fn stream_media_file(
+    path: &Path,
+    mime: &'static str,
+    range_header: Option<&str>,
+    inline_disposition: bool,
+) -> Response {
     let mut file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response(),
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(axum::body::Body::from("file unavailable"))
+                .unwrap()
+        }
     };
     let total = match file.metadata().await {
         Ok(m) => m.len(),
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "file unavailable").into_response(),
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(axum::body::Body::from("file unavailable"))
+                .unwrap()
+        }
     };
     if total == 0 {
-        return (StatusCode::NO_CONTENT, "").into_response();
+        let mut builder = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        if inline_disposition {
+            builder = builder.header(header::CONTENT_DISPOSITION, "inline");
+        }
+        return builder.body(axum::body::Body::empty()).unwrap();
     }
 
     if let Some(rh) = range_header {
@@ -258,15 +331,20 @@ pub async fn stream_audio_file(
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .body(axum::body::Body::empty())
                 .unwrap();
         };
         if file.seek(SeekFrom::Start(start)).await.is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "seek failed").into_response();
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .body(axum::body::Body::from("seek failed"))
+                .unwrap();
         }
         let len = end - start + 1;
         let stream = file_chunk_stream(file, len);
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
@@ -276,19 +354,27 @@ pub async fn stream_audio_file(
             )
             .header(header::CONTENT_LENGTH, len.to_string())
             .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        if inline_disposition {
+            builder = builder.header(header::CONTENT_DISPOSITION, "inline");
+        }
+        return builder
             .body(axum::body::Body::from_stream(stream))
             .unwrap();
     }
 
     let stream = file_chunk_stream(file, total);
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total.to_string())
         .header(header::CACHE_CONTROL, "no-store")
-        .body(axum::body::Body::from_stream(stream))
-        .unwrap()
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if inline_disposition {
+        builder = builder.header(header::CONTENT_DISPOSITION, "inline");
+    }
+    builder.body(axum::body::Body::from_stream(stream)).unwrap()
 }
 
 #[cfg(test)]
@@ -449,5 +535,136 @@ mod tests {
             resp.headers().get(header::CONTENT_RANGE).unwrap(),
             "bytes */10"
         );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[test]
+    fn video_mime_covers_all_previewable_containers() {
+        let cases: &[(&str, &str)] = &[
+            ("a.mp4", "video/mp4"),
+            ("b.m4v", "video/mp4"),
+            ("c.mov", "video/quicktime"),
+            ("d.webm", "video/webm"),
+            ("e.mkv", "video/x-matroska"),
+            ("f.ogv", "video/ogg"),
+            ("g.avi", "video/x-msvideo"),
+        ];
+        for (name, mime) in cases {
+            assert_eq!(
+                video_mime_for_path(Path::new(name)),
+                Some(*mime),
+                "wrong video MIME for {name}"
+            );
+        }
+        assert_eq!(video_mime_for_path(Path::new("CLIP.MP4")), Some("video/mp4"));
+        assert_eq!(video_mime_for_path(Path::new("song.wav")), None);
+        assert_eq!(video_mime_for_path(Path::new("no-extension")), None);
+    }
+
+    #[test]
+    fn preview_file_mime_covers_images_and_pdf() {
+        let cases: &[(&str, &str)] = &[
+            ("a.png", "image/png"),
+            ("b.jpg", "image/jpeg"),
+            ("c.jpeg", "image/jpeg"),
+            ("d.webp", "image/webp"),
+            ("e.gif", "image/gif"),
+            ("f.svg", "image/svg+xml"),
+            ("g.bmp", "image/bmp"),
+            ("h.pdf", "application/pdf"),
+        ];
+        for (name, mime) in cases {
+            assert_eq!(
+                preview_file_mime_for_path(Path::new(name)),
+                Some(*mime),
+                "wrong preview MIME for {name}"
+            );
+        }
+        assert_eq!(
+            preview_file_mime_for_path(Path::new("DOC.PDF")),
+            Some("application/pdf")
+        );
+        assert_eq!(preview_file_mime_for_path(Path::new("clip.mp4")), None);
+        assert_eq!(preview_file_mime_for_path(Path::new("no-extension")), None);
+    }
+
+    #[tokio::test]
+    async fn stream_media_file_sets_nosniff_inline_disposition_and_ranges() {
+        let name = format!(
+            "motif-stream-test-{}-{}.pdf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(name);
+        let data = b"%PDF-1.4\n0123456789abcdef\n%%EOF\n";
+        tokio::fs::write(&path, data).await.unwrap();
+
+        let full = stream_media_file(&path, "application/pdf", None, true).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/pdf"
+        );
+        assert_eq!(
+            full.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "inline"
+        );
+        assert_eq!(
+            full.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            full.headers().get(header::ACCEPT_RANGES).unwrap(),
+            "bytes"
+        );
+        let body = axum::body::to_bytes(full.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), data);
+
+        let partial = stream_media_file(&path, "application/pdf", Some("bytes=0-7"), true).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes 0-7/{}", data.len())
+        );
+        assert_eq!(
+            partial.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "inline"
+        );
+        assert_eq!(
+            partial
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        let body = axum::body::to_bytes(partial.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"%PDF-1.4");
+
+        let invalid = stream_media_file(&path, "application/pdf", Some("bytes=999-"), true).await;
+        assert_eq!(invalid.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            invalid.headers().get(header::CONTENT_RANGE).unwrap(),
+            &format!("bytes */{}", data.len())
+        );
+
+        let audio = stream_audio_file(&path, "video/mp4", Some("bytes=0-1")).await;
+        assert_eq!(audio.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(audio.headers().get(header::CONTENT_DISPOSITION).is_none());
+        assert_eq!(
+            audio.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+
+        let _ = tokio::fs::remove_file(&path).await;
     }
 }

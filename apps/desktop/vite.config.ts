@@ -72,6 +72,7 @@ export default defineConfig({
         assetFileNames: (info) => {
           const name = info.names?.[0] ?? info.name ?? "";
           if (name.endsWith(".css")) return "assets/app.css";
+          if (name.endsWith(".mjs")) return "assets/[name]-[hash].js";
           return "assets/[name]-[hash][extname]";
         },
       },

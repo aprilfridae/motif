@@ -49,6 +49,17 @@ impl SearchHit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeuralEmbedding {
+    pub digest: String,
+    pub space_id: String,
+    pub window_idx: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub dim: usize,
+    pub vec: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioFeatures {
     pub digest: String,
@@ -333,5 +344,68 @@ impl Catalog {
                 })
             })
             .optional()?)
+    }
+
+    pub fn upsert_neural_embeddings(
+        &self,
+        digest: &str,
+        space_id: &str,
+        windows: &[NeuralEmbedding],
+    ) -> Result<()> {
+        self.conn()
+            .prepare_cached("DELETE FROM neural_embedding WHERE digest=?1 AND space_id=?2")?
+            .execute(params![digest, space_id])?;
+        if !windows.is_empty() {
+            let mut ins = self.conn().prepare_cached(
+                "INSERT INTO neural_embedding(digest,space_id,window_idx,start_ms,end_ms,dim,vec)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for w in windows {
+                ins.execute(params![
+                    digest,
+                    space_id,
+                    w.window_idx as i64,
+                    w.start_ms as i64,
+                    w.end_ms as i64,
+                    w.dim as i64,
+                    w.vec
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_neural_embedding(&self, digest: &str, space_id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM neural_embedding WHERE digest=?1 AND space_id=?2 LIMIT 1)",
+            )?
+            .query_row(params![digest, space_id], |r| r.get(0))?)
+    }
+
+    pub fn get_neural_embeddings(
+        &self,
+        digest: &str,
+        space_id: &str,
+    ) -> Result<Vec<NeuralEmbedding>> {
+        let mut stmt = self.conn().prepare_cached(
+            "SELECT digest,space_id,window_idx,start_ms,end_ms,dim,vec
+             FROM neural_embedding
+             WHERE digest=?1 AND space_id=?2
+             ORDER BY window_idx",
+        )?;
+        let rows = stmt.query_map(params![digest, space_id], |r| {
+            Ok(NeuralEmbedding {
+                digest: r.get(0)?,
+                space_id: r.get(1)?,
+                window_idx: r.get::<_, i64>(2)? as usize,
+                start_ms: r.get::<_, i64>(3)? as u64,
+                end_ms: r.get::<_, i64>(4)? as u64,
+                dim: r.get::<_, i64>(5)? as usize,
+                vec: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
